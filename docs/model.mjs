@@ -4,7 +4,8 @@ const families = {
   E: '#dc93aa', F: '#d57b66', G: '#a2836d', H: '#b5b2ac', M: '#a99c96'
 };
 
-export const sortCodes = (a, b) => collator.compare(a.code, b.code);
+export const normalizeCode = value => String(value ?? '').trim().normalize('NFKC').toUpperCase().replace(/^([A-Z]+)0+(?=\d)/, '$1');
+export const sortCodes = (a, b) => collator.compare(normalizeCode(a.code), normalizeCode(b.code));
 export const yen = value => '¥' + Number(value || 0).toFixed(2);
 export const number = value => Number(value || 0).toLocaleString('zh-CN');
 
@@ -17,7 +18,7 @@ export function isLow(color) {
 }
 
 export function filterColors(colors, filter, query) {
-  const key = query.trim().toLocaleUpperCase();
+  const key = normalizeCode(query);
   return colors.filter(c => {
     const eligible = filter === 'all' ||
       (filter === 'shortage' && c.packs > 0) ||
@@ -32,9 +33,32 @@ export function selectedItems(proposal, safety) {
     .map(item => ({ code: item.code, packs: 1 }))).sort(sortCodes);
 }
 
-export function purchaseText(items, packSize) {
-  return 'Mard 补充装 ' + packSize + ' 颗/包：' + items.slice().sort(sortCodes)
-    .map(it => it.code + '×' + it.packs + '包').join('，');
+export function draftDifferences(proposal, draft) {
+  if (!draft) return [];
+  const required = new Map(proposal.mustBuy.map(it => [it.code, it.packs]));
+  const saved = new Map(draft.items.map(it => [it.code, it.packs]));
+  const optional = new Set(proposal.safety.map(it => it.code));
+  return [...new Set([...required.keys(), ...saved.keys()])].flatMap(code => {
+    const current = required.get(code) || 0;
+    const actual = saved.get(code) || 0;
+    return current === actual ? [] : [
+      { code, current, saved: actual, forReserve: current === 0 && actual === 1 && optional.has(code) }
+    ];
+  }).sort(sortCodes);
+}
+
+export function warningReason(color) {
+  const warning = color.warning || '';
+  if (!color.counted || warning.includes('未盘点')) return '未盘点，先看看实物';
+  if (warning.includes('双向临界')) return '余量会影响买几包';
+  if (warning.includes('略少')) return '少一些就要加 1 包';
+  if (warning.includes('略多')) return '多一些可省 1 包';
+  return warning.replace(/^⚠️?\s*/u, '');
+}
+
+export function colorsToReview(colors) {
+  return colors.filter(color => color.reviewPending || (color.warning || '').startsWith('⚠'))
+    .sort((a, b) => Number(a.warning?.includes('略多') || false) - Number(b.warning?.includes('略多') || false) || sortCodes(a, b));
 }
 
 export function overlay(snapshot, queue) {
@@ -45,12 +69,17 @@ export function overlay(snapshot, queue) {
   const transit = snapshot.transit.map(order => ({ ...order }));
   for (const op of queue) {
     const args = op.args;
-    if (op.action === 'calibrate' && colors.has(args.code)) {
-      const color = colors.get(args.code);
+    if (op.action === 'calibrate' && colors.has(normalizeCode(args.code))) {
+      const color = colors.get(normalizeCode(args.code));
       color.pending = true;
-      if (!op.blocked) {
+      if (args.review) {
+        color.reviewPending = true;
+        color.reviewBlocked = op.blocked;
+      }
+      if (!op.blocked && Number.isFinite(args.qty)) {
         color.stock = args.qty;
         color.counted = true;
+        color.stockVerified = false;
         color.tier = args.qty === 0 ? '缺货' : args.qty < 250 ? '快没了' : args.qty < 600 ? '半格' : '充足';
       }
     }
@@ -59,6 +88,13 @@ export function overlay(snapshot, queue) {
       pattern.pending = true;
       if (op.action === 'setPlan' && !op.blocked) pattern.checked = args.checked;
       if (op.action === 'finish') pattern.finishing = true;
+    }
+    if (op.action === 'setPlan' && args.patternDraft) {
+      const { name, size, items } = args.patternDraft;
+      patterns.set(op.id, {
+        id: op.id, name, size, items, total: items.reduce((sum, it) => sum + it.qty, 0), checked: true,
+        state: '待制作', readiness: op.blocked ? '导入待复核' : '导入待同步', pending: true, importing: true
+      });
     }
     if (op.action === 'saveDraft') {
       draft = { localId: op.id, items: args.items, packSize: args.packSize, pending: true, blocked: op.blocked };
@@ -90,8 +126,8 @@ export function overlay(snapshot, queue) {
 }
 
 function target(action, args) {
-  if (action === 'calibrate') return 'color:' + args.code;
-  if (action === 'setPlan') return 'pattern:' + args.patternId;
+  if (action === 'calibrate') return 'color:' + normalizeCode(args.code);
+  if (action === 'setPlan' && args.patternId) return 'pattern:' + args.patternId;
   return '';
 }
 
@@ -101,7 +137,7 @@ export function appendIntent(device, action, args, id, created = new Date().toIS
   const key = target(action, args);
   const previous = key && queue.findLast(item => target(item.action, item.args) === key);
   const entry = { id, book: device.snapshot.book, action, args: { ...args }, created };
-  if (previous && queue.at(-1) === previous && !previous.attempted) {
+  if (previous && queue.at(-1) === previous && !previous.attempted && !previous.args.review && !args.review) {
     entry.args.expected = previous.args.expected;
     if (previous.args.afterId) entry.args.afterId = previous.args.afterId;
     queue.pop();
@@ -115,8 +151,8 @@ export function appendIntent(device, action, args, id, created = new Date().toIS
 export function describe(op) {
   const a = op.args;
   switch (op.action) {
-    case 'calibrate': return a.code + ' 校准为 ' + number(a.qty) + ' 颗';
-    case 'setPlan': return (a.name || a.patternId) + (a.checked ? ' 加入备料' : ' 移出备料');
+    case 'calibrate': return a.code + (a.review ? ' 核对实物' : ' 校准为 ' + number(a.qty) + ' 颗');
+    case 'setPlan': return (a.patternDraft?.name || a.name || a.patternId) + (a.checked ? ' 加入备料' : ' 移出备料');
     case 'finish': return (a.name || a.patternId) + ' 标记完工';
     case 'saveDraft': return '保存采购草稿';
     case 'payDraft': return (a.orderId || '本机草稿') + ' 确认已付款';

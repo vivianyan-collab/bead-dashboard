@@ -1,0 +1,13 @@
+Browser OCR dependencies
+
+- tesseract.js 6.0.1, Apache-2.0
+  https://github.com/naptha/tesseract.js
+- tesseract.js-core 6.0.0, Apache-2.0
+  https://github.com/naptha/tesseract.js-core
+- @tesseract.js-data/eng 1.0.0, 4.0.0_best_int/eng.traineddata.gz
+  https://github.com/naptha/tessdata
+  The English language data is derived from the Tesseract project.
+  https://github.com/tesseract-ocr/tessdata_best
+
+Upstream packages are served locally with the website so the browser can
+recognize a selected screenshot without transmitting the image.

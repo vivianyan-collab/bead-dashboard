@@ -1,10 +1,15 @@
 import { readDevice, updateDevice } from './storage.mjs';
-import { appendIntent, describe, filterColors, isLow, number, overlay, purchaseText, selectedItems, swatch, yen } from './model.mjs';
+import { appendIntent, colorsToReview, describe, draftDifferences, filterColors, isLow, normalizeCode, number, overlay,
+  selectedItems, sortCodes, swatch, warningReason, yen } from './model.mjs';
+import { assessPattern, parseLegend, readLegend } from './trial-model.mjs';
 
 const $ = id => document.getElementById(id);
 const dialog = $('sheet-dialog');
 const contents = $('dashboard');
-const view = { filter: 'all', query: '', done: false, readyOnly: false, safety: new Set() };
+const view = { filter: 'all', query: '', done: false, readyOnly: false, safety: new Set(),
+  draftId: null, showColors: false, showReview: false };
+const trial = { text: '', total: '', colorCount: '', name: '', size: '', photo: null, url: '',
+  top: '65', bottom: '100', hints: '', started: false, busy: false, refresh: null };
 let device = { connection: null, snapshot: null, queue: [] };
 let busy = false;
 let clearing = false;
@@ -124,8 +129,10 @@ function renderStatus() {
   const n = device.queue.length;
   const status = $('sync-status');
   const clock = device.snapshot ? '上次同步 ' + stamp(device.snapshot.updatedAt) : '尚未同步';
-  status.textContent = busy ? '正在同步…' : connectionError ? clock + ' · ' + connectionError : clock;
+  status.textContent = busy ? '同步中…' : connectionError ? clock + ' · ' + connectionError : clock;
+  $('queue-label').textContent = n ? '待同步' : '同步';
   $('queue-count').textContent = String(n);
+  $('queue-count').hidden = !n;
   $('open-queue').setAttribute('aria-label', '查看同步记录，' + n + ' 条待同步');
 }
 
@@ -143,7 +150,12 @@ function render() {
   }
   const hadFocus = document.activeElement?.id === 'color-search';
   const caret = hadFocus ? document.activeElement.selectionStart : null;
-  const panels = [purchaseCard(data), metricsCard(data)];
+  const review = colorsToReview(data.colors);
+  const hasPurchase = data.proposal.mustBuy.length || data.proposal.safety.length || data.draft;
+  const panels = [];
+  if (review.length) panels.push(reviewCard(data, review));
+  if (hasPurchase) panels.push(purchaseCard(data, review.length));
+  panels.push(trialEntry(!review.length && !hasPurchase), metricsCard(data));
   if (data.transit.length) panels.push(receivingCard(data));
   panels.push(inventoryCard(data), patternCard(data));
   contents.replaceChildren(...panels);
@@ -154,77 +166,127 @@ function render() {
   }
 }
 
-function purchaseCard(data) {
-  const { element, head } = box('本轮采购结论', 'purchase', 'hero');
-  head.append(badge(view.safety.size ? '含所选安全余量' : '必买清单'));
-  const items = selectedItems(data.proposal, view.safety);
-  const packs = items.reduce((sum, it) => sum + it.packs, 0);
+function reviewCard(data, review) {
+  const { element, head } = box('回家先核对', 'review', 'review-card');
+  head.append(badge(review.length + ' 色', 'warn'));
+  for (const color of view.showReview ? review : review.slice(0, 4)) {
+    const row = button('', 'review-row', () => openCalibration(data, color, { review: true }));
+    row.setAttribute('aria-label', '核对 ' + color.code);
+    row.append(colorDot(color), node('strong', 'code', color.code),
+      node('span', 'quantity mono', color.counted ? '约 ' + number(color.stock) + ' 颗' : '待盘点'),
+      node('span', 'review-reason', color.reviewPending ? color.reviewBlocked ? '同步待复核' : '待同步' : warningReason(color)),
+      node('span', 'chevron', '›'));
+    element.append(row);
+  }
+  if (review.length > 4) element.append(button(view.showReview ? '收起' : '查看剩下 ' + (review.length - 4) + ' 色',
+    'text-button', () => { view.showReview = !view.showReview; render(); }));
+  return element;
+}
+
+const packsOf = items => items.reduce((sum, item) => sum + item.packs, 0);
+
+function shippingLabel(data, packs) {
   const cents = Math.round(data.config.packPrice * packs * 100);
   const gap = Math.max(0, Math.round(data.config.freeShip * 100) - cents);
-  const metrics = node('div', 'metrics');
-  const total = node('div');
-  total.append(node('strong', 'big-num mono', number(packs)), node('span', 'unit', '包'));
-  metrics.append(total, node('strong', 'amount mono', yen(cents / 100)));
-  const progress = node('progress', 'progress');
-  progress.max = Math.max(1, data.config.freeShip);
-  progress.value = Math.min(cents / 100, progress.max);
-  progress.setAttribute('aria-label', '包邮进度');
-  const waiting = data.colors.filter(color => color.need > color.stock && color.transit > 0 && color.packs === 0).length;
-  const shipping = packs === 0 ? '本轮无需采购' + (waiting ? '，还有 ' + waiting + ' 色待到货' : '') : gap > 0
-    ? '距 ' + yen(data.config.freeShip) + ' 包邮还差 ' + yen(gap / 100)
-    : '已达 ' + yen(data.config.freeShip) + ' 包邮门槛';
-  element.append(metrics, progress,
-    node('p', 'detail', shipping + ' · ' + data.proposal.patterns + ' 张图纸纳入备料'));
-  if (cents / 100 > data.config.budgetCap) element.append(node('p', 'notice timeout-note', '预计超出单次预算 ' + yen(data.config.budgetCap)));
-  if (device.queue.length || connectionError) {
-    element.append(node('p', 'notice timeout-note', '此清单来自上次同步。待同步的变更入账后，Sheet 会重新计算。'));
+  if (packs === 0) return data.proposal.patterns + ' 张图纸纳入备料';
+  return gap > 0 ? '距包邮差 ' + yen(gap / 100) + ' · 可再加入 1–2 张图' : '已达包邮门槛';
+}
+
+function purchaseCard(data, reviewCount) {
+  const { element, head } = box('本轮采购', 'purchase', 'purchase-card');
+  const { mustBuy, safety } = data.proposal;
+  const base = packsOf(mustBuy);
+  if (reviewCount || device.queue.length || connectionError) head.append(badge('暂估', 'warn'));
+  element.append(node('p', 'purchase-total mono', base ? '必买 ' + base + ' 包 · ' + yen(base * data.config.packPrice) : '暂无必买'));
+  if (safety.length) {
+    const what = safety.length === 1 ? safety[0].code + ' 可加 1 包' : safety.length + ' 色各可加 1 包';
+    const withReserve = base + safety.length;
+    element.append(node('p', 'detail reserve-note', what + '当备用 · 共 ' + withReserve + ' 包 ' +
+      yen(withReserve * data.config.packPrice)));
   }
-  if (data.proposal.safety.length) {
-    const options = node('details', 'inline-details');
-    const summary = node('summary', '', '仅差安全余量 · ' + data.proposal.safety.length + ' 色可选');
-    options.append(summary);
-    if (view.safety.size) options.open = true;
-    for (const it of data.proposal.safety) {
-      const el = node('label', 'row-action');
-      const check = input('checkbox');
-      check.checked = view.safety.has(it.code);
-      check.addEventListener('change', () => {
-        if (check.checked) view.safety.add(it.code); else view.safety.delete(it.code);
-        const next = purchaseCard(data);
-        next.querySelector('details').open = true;
-        element.replaceWith(next);
-      });
-      el.append(check, node('span', '', it.code + ' · 预留少 ' + number(it.gap) + ' 颗 · 加 1 包'));
-      options.append(el);
-    }
-    element.append(options);
-  }
+  const foot = node('div', 'spread purchase-foot');
+  foot.append(node('span', 'detail', shippingLabel(data, base)),
+    button(mustBuy.length ? '看 ' + mustBuy.length + ' 色清单 ›' : '看采购明细 ›',
+      'text-button', () => openPurchase(data)));
+  element.append(foot);
+  return element;
+}
+
+function purchaseRow(color, code, packs) {
+  const row = node('div', 'purchase-line');
+  row.append(colorDot(color), node('strong', 'code', code), node('span', 'mono', '× ' + packs + ' 包'));
+  return row;
+}
+
+function openPurchase(data) {
+  const content = node('div');
+  const total = node('p', 'purchase-total mono');
+  const shipping = node('p', 'detail');
+  const colors = new Map(data.colors.map(color => [color.code, color]));
   const pendingDraft = device.queue.some(op => ['saveDraft', 'payDraft'].includes(op.action));
-  element.append(actions(
-    button('复制本轮清单', 'button primary', () => void copyItems(items, data.config.packSize), !items.length),
-    button(data.draft ? '更新采购草稿' : '保存采购草稿', 'button secondary',
-      () => openSaveDraft(data, items), !items.length || pendingDraft)
-  ));
+  const save = button(data.draft ? '用这份数量更新草稿' : '按这份清单保存草稿', 'button primary',
+    () => openSaveDraft(data, selectedItems(data.proposal, view.safety)));
+  const drawTotal = () => {
+    const items = selectedItems(data.proposal, view.safety);
+    const packs = packsOf(items);
+    const amount = packs * data.config.packPrice;
+    total.textContent = packs + ' 包 · ' + yen(amount);
+    shipping.textContent = shippingLabel(data, packs) + (amount > data.config.budgetCap ? ' · 超出预算 ' + yen(data.config.budgetCap) : '');
+    save.disabled = !items.length || pendingDraft;
+  };
+  drawTotal();
+  content.append(total, shipping);
+  if (device.queue.length || connectionError) content.append(node('p', 'notice timeout-note', '显示上次同步的采购数量'));
+  content.append(node('h3', 'subheading', '必买色号'));
+  for (const it of data.proposal.mustBuy.slice().sort(sortCodes)) content.append(purchaseRow(colors.get(it.code), it.code, it.packs));
+  if (!data.proposal.mustBuy.length) content.append(node('p', 'detail', '当前没有硬缺口'));
+  if (data.proposal.safety.length) content.append(node('h3', 'subheading', '可选加购'));
+  for (const it of data.proposal.safety) {
+    const row = node('label', 'option-line row-action');
+    const check = input('checkbox');
+    check.checked = view.safety.has(it.code);
+    check.addEventListener('change', () => {
+      if (check.checked) view.safety.add(it.code); else view.safety.delete(it.code);
+      drawTotal();
+    });
+    const color = colors.get(it.code);
+    const info = node('span');
+    info.append(node('strong', '', it.code + ' · 加 1 包'),
+      node('span', 'detail block', '图纸用量够，留掉豆备用还差 ' + number(it.gap) + ' 颗'));
+    if (color && !color.transit) {
+      info.append(node('span', 'detail block', '实物少于 ' + number(color.need) + ' 颗就得补。达到 ' +
+        number(color.bufferedNeed) + ' 颗就够备用。'));
+    }
+    row.append(check, colorDot(color), info);
+    content.append(row);
+  }
+  content.append(actions(save));
   if (data.draft) {
     const draft = data.draft;
     const summary = node('div', 'draft-row');
-    const header = node('div', 'spread');
-    const packs = draft.items.reduce((sum, it) => sum + it.packs, 0);
-    header.append(node('h3', '', '采购草稿 · ' + packs + ' 包'),
-      badge(draft.pendingPayment ? '付款待同步' : draft.pending ? '保存待同步' : '已保存', draft.pending ? 'warn' : ''));
-    summary.append(header, node('p', 'detail', draft.id || '这份清单已保存在本机'),
-      actions(button('复制草稿清单', 'button secondary', () => void copyItems(draft.items, draft.packSize || data.config.packSize)),
-        button('确认已付款', 'button subtle', () => openPayment(data, draft), draft.pendingPayment || draft.blocked)));
-    element.append(summary);
+    const diffs = draftDifferences(data.proposal, draft);
+    const heading = node('div', 'spread');
+    heading.append(node('h3', '', '已保存草稿 · ' + packsOf(draft.items) + ' 包'),
+      badge(draft.pendingPayment ? '付款待同步' : draft.pending ? '保存待同步' : '待付款'));
+    summary.append(heading);
+    if (diffs.length) {
+      for (const item of diffs) {
+        summary.append(node('p', 'detail', item.forReserve ?
+          item.code + '：草稿含 1 包备用' : item.code + '：当前必买 ' + item.current + ' 包，草稿 ' + item.saved + ' 包'));
+      }
+    } else summary.append(node('p', 'detail', '与本轮必买数量一致'));
+    summary.append(actions(button('确认已付款', 'button secondary', () => openPayment(data, draft),
+      draft.pendingPayment || draft.blocked)));
+    content.append(summary);
   }
-  return element;
+  showDialog('逐色下单清单', content);
 }
 
 function openSaveDraft(data, items) {
   const total = items.reduce((sum, it) => sum + it.packs, 0);
   const content = node('div');
   content.append(node('p', 'detail', total + ' 包 · ' + yen(total * data.config.packPrice) +
-    (data.draft ? '。保存后替换当前未付款草稿。' : '。保存这份清单后可以复制并确认付款。')));
+    (data.draft ? '。保存后替换当前未付款草稿。' : '。付款后可以在这里登记实际购买。')));
   content.append(actions(button('保存这份草稿', 'button primary', () => void enqueue('saveDraft', {
     plan: data.proposal.version, drafts: data.draftVersion, packSize: data.config.packSize,
     safety: [...view.safety], items
@@ -253,7 +315,7 @@ function openPayment(data, draft) {
   content.append(rows, button('添加实买色号', 'text-button', () => addLine('', '')));
   content.append(actions(button('确认已付款并转在途', 'button primary', () => {
     const matched = new Set(data.colors.map(c => c.code));
-    const items = inputs.map(it => ({ code: it.codeInput.value.trim().toUpperCase(), packs: Number(it.amount.value) }))
+    const items = inputs.map(it => ({ code: normalizeCode(it.codeInput.value), packs: Number(it.amount.value) }))
       .filter(it => it.code || it.packs);
     if (items.some(it => !matched.has(it.code) || !Number.isInteger(it.packs) || it.packs < 0) ||
         new Set(items.map(it => it.code)).size !== items.length || !items.some(it => it.packs > 0)) {
@@ -267,20 +329,18 @@ function openPayment(data, draft) {
 }
 
 function metricsCard(data) {
-  const section = node('section', 'kpis');
+  const section = node('section', 'status-links');
   section.setAttribute('aria-label', '豆仓状态');
   const values = [
-    ['缺口待买', data.proposal.mustBuy.length, '色', 'urgent', () => chooseColors('shortage')],
-    ['在途待收', data.transit.length, '单', '', () => data.transit.length ? jump('receiving') : notice('当前没有在途订单')],
-    ['偏少／已空', data.colors.filter(isLow).length, '色', 'urgent', () => chooseColors('low')],
+    ['在途待收', data.transit.length, '单', () => jump('receiving')],
+    ['偏少／已空', data.colors.filter(isLow).length, '色', () => chooseColors('low')],
     ['单独可拼', data.patterns.filter(p => p.state === '待制作' && p.readiness.startsWith('单独可拼')).length,
-      '张', 'ready', () => { view.done = false; view.readyOnly = true; render(); jump('patterns'); }]
+      '张', () => { view.done = false; view.readyOnly = true; render(); jump('patterns'); }]
   ];
-  for (const [title, value, unit, style, handler] of values) {
-    const el = button('', 'kpi' + (style ? ' kpi-' + style : ''), handler);
-    el.append(node('strong', '', number(value) + ' ' + unit), node('span', 'muted', title));
-    section.append(el);
+  for (const [title, value, unit, handler] of values) {
+    if (value) section.append(button(title + ' ' + number(value) + ' ' + unit, 'chip', handler));
   }
+  section.hidden = !section.children.length;
   return section;
 }
 
@@ -359,34 +419,36 @@ function inventoryCard(data) {
   search.autocomplete = 'off';
   const list = node('div', 'color-list');
   const drawRows = () => {
-    const colors = filterColors(data.colors, view.filter, view.query);
     list.replaceChildren();
+    if (!view.query.trim() && view.filter === 'all' && !view.showColors) return;
+    const colors = filterColors(data.colors, view.filter, view.query);
     if (!colors.length) list.append(node('p', 'detail empty', '当前筛选下没有匹配色号'));
     for (const c of colors) {
       const row = button('', 'color-row', () => openCalibration(data, c));
       const label = node('span');
-      label.append(node('strong', '', c.code), node('span', 'detail', '  ' + (c.name || c.family)));
+      label.append(node('strong', '', c.code));
+      if (c.name || view.query) label.append(node('span', 'detail', '  ' + (c.name || c.family)));
       const right = node('span', 'right');
-      right.append(badge(c.pending ? '校准待同步' : c.packs > 0 ? '待买 ' + c.packs + ' 包' : c.tier || '待盘点',
-        !c.pending && (isLow(c) || c.packs > 0) ? 'warn' : 'neutral'),
-        node('span', 'detail', (c.counted ? '约 ' + number(c.stock) + ' 颗' : '暂未盘点') +
-          (c.transit ? ' · 在途 ' + number(c.transit) : '')));
-      right.lastChild.style.display = 'block';
+      if (c.pending || c.packs > 0 || isLow(c) || !c.counted) right.append(
+        badge(c.pending ? '待同步' : c.packs > 0 ? '待买 ' + c.packs + ' 包' : c.tier || '待盘点', 'warn'));
+      right.append(node('span', 'detail block mono', (c.counted ? '约 ' + number(c.stock) + ' 颗' : '未盘点') +
+        (c.transit ? ' · 在途 ' + number(c.transit) : '')));
       row.append(colorDot(c), label, right);
       list.append(row);
     }
   };
   search.addEventListener('input', () => { view.query = search.value; drawRows(); });
   const filters = node('div', 'filters');
-  const tabs = [['shortage', '缺口待买'], ['low', '偏少或已空'], ['uncounted', '未盘点'], ['all', '全部']];
+  const tabs = [['shortage', '缺口待买'], ['low', '偏少或已空'], ['uncounted', '未盘点'], ['all', '全部 ' + data.colors.length + ' 色']];
   for (const [key, text] of tabs) {
     const el = button(text, 'chip', () => {
       view.filter = key;
-      for (const sibling of filters.children) sibling.setAttribute('aria-pressed', String(sibling === el));
+      view.showColors = key === 'all' ? !view.showColors : false;
+      for (const sibling of filters.children) sibling.setAttribute('aria-pressed', String(sibling === el && (key !== 'all' || view.showColors)));
       list.scrollTop = 0;
       drawRows();
     });
-    el.setAttribute('aria-pressed', String(view.filter === key));
+    el.setAttribute('aria-pressed', String(view.filter === key && (key !== 'all' || view.showColors)));
     filters.append(el);
   }
   drawRows();
@@ -394,15 +456,25 @@ function inventoryCard(data) {
   return element;
 }
 
-function openCalibration(data, color) {
+function openCalibration(data, color, { review = false, returnToTrial = false } = {}) {
+  if (color.pending) return notice('这色有操作待同步，可在同步记录里查看');
   const content = node('div');
+  const reviewing = review && data.features?.review;
   const top = node('div', 'stat-line');
   top.append(colorDot(color, true), node('p', 'detail', (color.name || color.family) + ' · ' +
     (color.counted ? '当前约 ' + number(color.stock) + ' 颗' : '未盘点')));
-  content.append(top, node('p', 'detail drawer-choice', '选择该色盒内和余袋的合计估量。'));
-  if (/^[⚠💡]/u.test(color.warning)) content.append(node('p', 'notice', color.warning));
+  content.append(top, node('p', 'detail drawer-choice', '核对盒内和余袋的合计估量。'));
+  if (/^[⚠💡]/u.test(color.warning)) content.append(node('p', 'notice', color.warning.startsWith('⚠') ? warningReason(color) : color.warning));
+  if (review && !reviewing) content.append(node('p', 'notice', '豆仓接口升级后，这里可以连同实物核对一起保存。'));
   const levels = node('div', 'levels');
-  const save = (qty, level = '') => void enqueue('calibrate', { code: color.code, expected: color.version, qty, level });
+  const save = (qty, level = '') => {
+    const args = { code: color.code, expected: color.version, level };
+    if (qty !== undefined) args.qty = qty;
+    if (reviewing) Object.assign(args, { review: true, reviewVersion: color.reviewVersion });
+    void enqueue('calibrate', args, returnToTrial ? openTrial : null);
+  };
+  if (reviewing && color.counted) content.append(actions(
+    button('已核对，数量没变', 'button primary', () => save(undefined))));
   for (const level of ['双', '满', '半', '少', '空']) {
     const qty = data.config.levels[level];
     const el = button('', 'level', () => save(qty, level));
@@ -413,12 +485,234 @@ function openCalibration(data, color) {
   const details = node('details', 'inline-details');
   const exact = input('number', color.stock);
   details.append(node('summary', '', '输入具体颗数'), label('盒内与余袋合计', exact),
-    actions(button('应用估量', 'button primary', () => {
+    actions(button(reviewing ? '更新估量并确认' : '应用估量', 'button primary', () => {
       if (exact.value === '' || !exact.validity.valid) return notice('请填非负整数颗数');
       save(Number(exact.value));
     })));
   content.append(details);
-  showDialog(color.code + ' 档位校准', content);
+  if (returnToTrial) content.append(button('返回试拼', 'text-button', openTrial));
+  showDialog(color.code + (reviewing ? ' 实物核对' : ' 档位校准'), content);
+}
+
+function trialEntry(primary) {
+  const element = node('section', 'card trial-entry' + (primary ? ' trial-first' : ''));
+  element.id = 'try';
+  const open = button('', 'entry-button', openTrial);
+  open.append(node('span', 'try-icon', '＋'), node('strong', '', '传图看能不能拼'), node('span', 'chevron', '›'));
+  element.append(open);
+  return element;
+}
+
+function resetTrialPhoto(photo = null) {
+  if (trial.url) URL.revokeObjectURL(trial.url);
+  trial.photo = photo;
+  trial.url = photo ? URL.createObjectURL(photo) : '';
+}
+
+function openTrial() {
+  if (!device.snapshot) return notice('先同步豆仓，再测算这张图');
+  const content = node('div', 'trial-form');
+  const picker = input('file');
+  picker.accept = 'image/*';
+  picker.className = 'file-input';
+  const fileLabel = label(trial.photo ? '换一张截图' : '选择图纸截图', picker);
+  fileLabel.className = 'button secondary file-trigger';
+  const photo = node('details', 'inline-details photo-details');
+  const img = node('img', 'photo-preview');
+  img.alt = '图纸截图';
+  const area = node('div', 'crop-area');
+  const frame = node('div', 'preview-frame');
+  frame.append(img, area);
+  const top = input('range', trial.top);
+  const bottom = input('range', trial.bottom);
+  top.min = '0'; top.max = '90';
+  bottom.min = '10'; bottom.max = '100';
+  const bounds = node('div', 'crop-controls');
+  bounds.append(label('识别区上边', top), label('识别区下边', bottom));
+  const hint = node('p', 'detail', trial.hints);
+  hint.setAttribute('role', 'status');
+  const paste = node('textarea', 'input legend-input');
+  paste.value = trial.text;
+  paste.rows = 3;
+  paste.placeholder = 'H12 670\nE1 311';
+  paste.autocapitalize = 'characters';
+  paste.spellcheck = false;
+  const total = input('number', trial.total);
+  const counts = input('number', trial.colorCount);
+  total.min = counts.min = '1';
+  total.placeholder = counts.placeholder = '有标注时填';
+  const metadata = node('div', 'trial-fields');
+  metadata.append(label('图上总颗数', total), label('图上总色数', counts));
+  const result = node('div', 'trial-result');
+  result.setAttribute('aria-live', 'polite');
+  const check = button('核对用量并测算', 'button primary', () => {
+    trial.started = true;
+    trial.refresh();
+  });
+  const recognize = button('识别选中的区域', 'button secondary', async () => {
+    if (trial.busy || !trial.photo) return;
+    trial.busy = true;
+    const update = message => {
+      trial.hints = message;
+      if (dialog.open && $('dialog-title').textContent === '传图看能不能拼') {
+        const status = dialog.querySelector('[data-ocr-status]');
+        if (status) status.textContent = message;
+      }
+    };
+    trial.reflect?.();
+    update('正在准备图片识别…');
+    try {
+      const { recognizeLegend } = await import('./ocr.mjs');
+      const extracted = await recognizeLegend(trial.photo, Number(trial.top), Number(trial.bottom), update);
+      const available = new Set(device.snapshot.colors.map(color => color.code));
+      const draft = readLegend(extracted, available);
+      if (draft.lines) trial.text = draft.lines;
+      trial.started = false;
+      update(draft.lines ? (draft.toCheck.length ?
+        '请核对 ' + draft.toCheck.slice(0, 4).join('、') + (draft.toCheck.length > 4 ? ' 等色' : '') + '，再对照图上总色数。' :
+        draft.incomplete ? '有数字没能配对，请对照原图看明细是否完整。' : '已读出明细。确认色号和颗数后测算。') :
+        '请框住图上的用量明细后重试，或手动填入色号和颗数。');
+    } catch (_) {
+      update('暂时没读到用量。可以重新选用量区域，或在下面直接填色号和颗数。');
+    } finally {
+      trial.busy = false;
+      trial.reflect?.();
+      trial.refresh?.();
+    }
+  }, trial.busy);
+  hint.dataset.ocrStatus = '';
+  const drawCrop = () => {
+    trial.top = top.value;
+    trial.bottom = bottom.value;
+    area.style.top = trial.top + '%';
+    area.style.height = (Number(trial.bottom) - Number(trial.top)) + '%';
+    frame.style.setProperty('--crop-top', trial.top + '%');
+    frame.style.setProperty('--crop-bottom', trial.bottom + '%');
+  };
+  top.addEventListener('input', () => {
+    if (Number(top.value) + 5 > Number(bottom.value)) bottom.value = String(Number(top.value) + 5);
+    drawCrop();
+  });
+  bottom.addEventListener('input', () => {
+    if (Number(top.value) + 5 > Number(bottom.value)) top.value = String(Number(bottom.value) - 5);
+    drawCrop();
+  });
+  picker.addEventListener('change', () => {
+    const file = picker.files?.[0];
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) return notice('请选 20 MB 以下的图纸截图');
+    resetTrialPhoto(file);
+    if (fileLabel.firstElementChild) fileLabel.firstElementChild.textContent = '换一张截图';
+    trial.text = trial.total = trial.colorCount = trial.name = trial.size = '';
+    trial.started = false;
+    total.value = counts.value = '';
+    trial.hints = '把框对准图上标有色号和颗数的区域。';
+    top.value = '65'; bottom.value = '100';
+    drawCrop();
+    photo.open = true;
+    trial.reflect();
+    trial.refresh();
+  });
+  const change = (key, field) => field.addEventListener('input', () => {
+    trial[key] = field.value;
+    trial.started = false;
+    trial.refresh();
+  });
+  change('text', paste);
+  change('total', total);
+  change('colorCount', counts);
+  trial.reflect = () => {
+    photo.hidden = !trial.photo;
+    if (trial.url && img.src !== trial.url) img.src = trial.url;
+    paste.value = trial.text;
+    picker.disabled = paste.disabled = check.disabled = recognize.disabled = trial.busy;
+    hint.textContent = trial.hints;
+  };
+  trial.refresh = () => {
+    result.replaceChildren();
+    const data = overlay(device.snapshot, device.queue);
+    if (!data) return;
+    if (!trial.text.trim()) {
+      if (trial.started) result.append(node('p', 'notice', '请先识别截图，或填入色号和颗数'));
+      return;
+    }
+    const dataCodes = new Set(data.colors.map(color => color.code));
+    const parsed = parseLegend(trial.text, dataCodes);
+    const stats = parsed.items.length + ' 色 · ' + number(parsed.total) + ' 颗';
+    result.append(node('p', 'detail', '明细合计 ' + stats));
+    if (!trial.started) return;
+    const problems = parsed.errors.slice();
+    if (!parsed.items.length) problems.push('请先填入至少一个色号和颗数');
+    if (trial.total && Number(trial.total) !== parsed.total) problems.push('合计颗数与图上的总颗数不一致');
+    if (trial.colorCount && Number(trial.colorCount) !== parsed.items.length) problems.push('识别出的色数与图上标注的不一致');
+    if (problems.length) {
+      for (const problem of problems.slice(0, 4)) result.append(node('p', 'notice timeout-note', problem));
+      if (problems.length > 4) result.append(node('p', 'detail', '还有 ' + (problems.length - 4) + ' 处需要核对'));
+      return;
+    }
+    result.append(trialJudgement(data, parsed));
+  };
+  photo.append(node('summary', '', '查看截图和识别范围'), frame, bounds, recognize);
+  if (trial.photo && !trial.text) photo.open = true;
+  content.append(fileLabel, photo, hint, label('色号和颗数', paste), metadata, actions(check), result);
+  drawCrop();
+  trial.reflect();
+  trial.refresh();
+  showDialog('传图看能不能拼', content);
+}
+
+function trialJudgement(data, parsed) {
+  const result = assessPattern(parsed.items, data.colors, data.config.tolerance ?? 100);
+  const panel = node('div', 'judgement ' + (result.status === 'ready' ? 'judgement-ready' : ''));
+  const headings = {
+    ready: '现在能拼',
+    transit: '到货后能拼',
+    missing: (result.verify.length ? '至少还缺 ' : '还缺 ') + result.missing.length + ' 色',
+    verify: '先核对 ' + result.verify.length + ' 色，就能判断'
+  };
+  const storedOnly = !navigator.onLine || connectionError || device.queue.length;
+  panel.append(node('h3', '', (storedOnly ? '暂估 · ' : '') + headings[result.status]),
+    node('p', 'detail', '按单张图纸用量 · 库存同步于 ' + stamp(data.updatedAt)));
+  for (const it of [...result.missing, ...result.transit, ...result.verify]) {
+    const detail = it.status === 'missing' ? '还差约 ' + number(it.gap) + ' 颗' :
+      it.status === 'transit' ? '在途 ' + number(it.transit) + ' 颗' : it.color?.pending ? '待同步' : '需实物核对';
+    const info = node('span', 'trial-color-info');
+    info.append(node('strong', '', it.code + ' · ' + detail),
+      node('span', 'detail block', '用 ' + number(it.qty) + ' 颗 · ' +
+        (it.color?.counted ? '现货约 ' + number(it.stock) + ' 颗' : '库存未盘点')));
+    const needsReview = it.status === 'verify' && it.color && !it.color.pending;
+    const row = needsReview ? button('', 'trial-color trial-check',
+      () => openCalibration(data, it.color, { review: true, returnToTrial: true })) : node('div', 'trial-color');
+    row.append(colorDot(it.color), info);
+    if (needsReview) row.append(node('span', 'chevron', '›'));
+    panel.append(row);
+  }
+  if (data.features?.importPattern) {
+    const save = node('details', 'inline-details');
+    const name = input('text', trial.name);
+    name.maxLength = 120;
+    name.placeholder = '图纸名称';
+    const size = input('text', trial.size);
+    size.placeholder = '如 78×78';
+    size.maxLength = 32;
+    name.addEventListener('input', () => { trial.name = name.value; });
+    size.addEventListener('input', () => { trial.size = size.value; });
+    const submit = button('确认加入本轮备料', 'button secondary', () => {
+      if (!trial.name.trim()) { name.focus(); return notice('给这张图纸起个名字'); }
+      const patternDraft = {
+        name: trial.name.trim(), size: trial.size.trim(), items: parsed.items,
+        total: parsed.total, colorCount: parsed.items.length
+      };
+      void enqueue('setPlan', { checked: true, patternDraft }, () => {
+        resetTrialPhoto();
+        trial.text = trial.total = trial.colorCount = trial.name = trial.size = trial.hints = '';
+        trial.started = false;
+      });
+    });
+    save.append(node('summary', '', '加入本轮备料'), label('图纸名称', name), label('尺寸（选填）', size), actions(submit));
+    panel.append(save);
+  }
+  return panel;
 }
 
 function patternCard(data) {
@@ -443,16 +737,14 @@ function patternCard(data) {
       [pattern.size, number(pattern.total) + ' 颗'].filter(Boolean).join(' · ')));
     const status = pattern.finishing ? '完工待同步' :
       pattern.state === '已完工' ? '已完工' : pattern.readiness || '待制作';
-    header.append(title, badge(status, status.startsWith('单独可拼') ? '' : 'neutral'));
-    item.append(header);
     const missing = pattern.items.filter(it => ['还需采购', '待盘点', '到货可拼'].includes(it.status));
-    if (missing.length) {
-      const details = node('details', 'inline-details');
-      details.append(node('summary', '', '待处理 ' + missing.length + ' 色'),
-        node('p', 'detail', missing.map(it => it.code + ' ' + it.status).join('、')));
-      item.append(details);
-    }
-    if (pattern.state !== '已完工') {
+    const short = status.startsWith('还需采购') ? '缺 ' + missing.filter(it => it.status === '还需采购').length + ' 色' :
+      status.startsWith('单独可拼') ? '可单独拼' : status.startsWith('到货后可拼') ? '到货后可拼' :
+        status.startsWith('待盘点') ? '待盘点' : status;
+    header.append(title, pattern.state === '已完工' || pattern.importing ? badge(short, 'neutral') :
+      button(short + ' ›', 'status-button ' + (missing.length ? 'warm' : ''), () => openPatternDetails(data, pattern)));
+    item.append(header);
+    if (pattern.state !== '已完工' && !pattern.importing) {
       const row = node('div', 'spread');
       const check = input('checkbox');
       check.checked = pattern.checked;
@@ -462,12 +754,24 @@ function patternCard(data) {
       }));
       const checkLabel = node('label', 'row-action detail');
       checkLabel.append(check, node('span', '', pattern.pending && !pattern.finishing ? '备料待同步' : '纳入本轮采购'));
-      row.append(checkLabel, button('标记完工', 'compact', () => openFinish(data, pattern), pattern.finishing));
+      row.append(checkLabel);
       item.append(row);
     }
     element.append(item);
   }
   return element;
+}
+
+function openPatternDetails(data, pattern) {
+  const content = node('div');
+  content.append(node('p', 'detail', pattern.readiness));
+  for (const item of pattern.items.filter(it => ['还需采购', '待盘点', '到货可拼'].includes(it.status))) {
+    const row = node('div', 'line spread');
+    row.append(node('strong', '', item.code), node('span', 'detail', item.status + ' · 用 ' + number(item.qty) + ' 颗'));
+    content.append(row);
+  }
+  content.append(actions(button('标记完工', 'button secondary', () => openFinish(data, pattern), pattern.finishing)));
+  showDialog(pattern.name || pattern.id, content);
 }
 
 function openFinish(data, pattern) {
@@ -508,22 +812,6 @@ function openFinish(data, pattern) {
     });
   }, !pattern.items.length)));
   showDialog('完工核销', content);
-}
-
-async function copyItems(items, packSize) {
-  const text = purchaseText(items, packSize);
-  try {
-    await navigator.clipboard.writeText(text);
-    notice('清单已复制');
-  } catch (_) {
-    const manual = node('textarea', 'input');
-    manual.value = text;
-    manual.readOnly = true;
-    manual.rows = 5;
-    manual.setAttribute('aria-label', '可复制的采购清单');
-    showDialog('下单清单', manual);
-    manual.select();
-  }
 }
 
 function normalizeUrl(raw) {
@@ -636,7 +924,7 @@ async function discard(id, refresh = true) {
   }
 }
 
-async function enqueue(action, args) {
+async function enqueue(action, args, afterSave) {
   if (submitting) return;
   submitting = true;
   try {
@@ -645,6 +933,7 @@ async function enqueue(action, args) {
     if (dialog.open) dialog.close();
     notice('已保存在手机 · 待同步');
     render();
+    if (afterSave) afterSave();
     void sync();
   } catch (err) {
     notice(err.message || '暂时无法保存，请重试');
@@ -720,6 +1009,13 @@ async function sync() {
         return { ...current, snapshot };
       });
       connectionError = device.queue[0]?.blocked ? '有操作待复核' : '';
+      const savedDraft = snapshot.drafts.at(-1);
+      const draftId = savedDraft?.id || null;
+      if (view.draftId !== draftId) {
+        view.draftId = draftId;
+        view.safety = new Set(savedDraft?.items.filter(it => it.packs === 1 &&
+          snapshot.proposal.safety.some(safety => safety.code === it.code)).map(it => it.code));
+      }
       view.safety = new Set([...view.safety].filter(code => snapshot.proposal.safety.some(it => it.code === code)));
       if (lastMessage) notice(lastMessage);
     } catch (err) { connectionError = err.message; }
@@ -731,6 +1027,7 @@ async function sync() {
     busy = false;
     render();
     if (dialog.open && $('dialog-title').textContent === '同步记录') openQueue();
+    if (dialog.open && $('dialog-title').textContent === '传图看能不能拼') trial.refresh?.();
     if (!clearing && !connectionError && device.queue[0] && !device.queue[0].blocked && !device.queue[0].attempted) {
       setTimeout(() => { void sync(); }, 300);
     }

@@ -1,9 +1,12 @@
-const CACHE = 'beanbox-assets-v1';
-const assets = ['./', './index.html', './styles.css', './app.mjs', './model.mjs', './storage.mjs'];
+const CACHE = 'beanbox-assets-v2';
+const assets = ['./', './index.html', './styles.css', './app.mjs', './model.mjs', './storage.mjs', './trial-model.mjs'];
 const allowed = new Set(assets.map(path => new URL(path, self.registration.scope).href));
+const optional = new Set(['./ocr.mjs', ...[
+  'tesseract.esm.min.js', 'worker.min.js', 'tesseract-core-lstm.wasm.js', 'tesseract-core-simd-lstm.wasm.js', 'eng.traineddata.gz'
+].map(path => './vendor/tesseract/' + path)].map(path => new URL(path, self.registration.scope).href));
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(assets)));
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(assets)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', event => {
@@ -16,7 +19,7 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   url.search = '';
-  if (!allowed.has(url.href)) return;
+  if (!allowed.has(url.href) && !optional.has(url.href)) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     if (event.request.mode === 'navigate') {
@@ -24,6 +27,9 @@ self.addEventListener('fetch', event => {
       if (cached) return cached;
     }
     const cached = await cache.match(url.href);
-    return cached || fetch(event.request);
+    if (cached) return cached;
+    const response = await fetch(event.request);
+    if (response.ok && optional.has(url.href)) await cache.put(url.href, response.clone()).catch(() => {});
+    return response;
   })());
 });
