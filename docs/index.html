@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f7f6f0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'none'">
+    <title>拼豆管家</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="top-inner">
+        <div class="brand"><span class="beads" aria-hidden="true"></span><h1>拼豆管家</h1></div>
+        <div class="toolbar">
+          <button id="jump-search" class="compact" type="button" hidden>查色</button>
+          <button id="open-settings" class="compact" type="button">连接设置</button>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <div class="sync-bar">
+        <span id="sync-status" role="status">正在打开豆仓</span>
+        <button id="open-queue" class="text-button" type="button">待同步 <span id="queue-count">0</span></button>
+      </div>
+      <div id="dashboard"></div>
+    </main>
+    <dialog id="sheet-dialog" aria-labelledby="dialog-title">
+      <div class="drawer-head">
+        <h2 id="dialog-title"></h2>
+        <button id="close-dialog" class="compact" type="button">关闭</button>
+      </div>
+      <div id="dialog-body"></div>
+    </dialog>
+    <aside id="toast" class="toast" role="status" aria-live="polite" hidden></aside>
+    <noscript>请启用 JavaScript 后打开拼豆管家。</noscript>
+  </body>
+</html>
