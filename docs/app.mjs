@@ -16,6 +16,7 @@ let clearing = false;
 let submitting = false;
 let connectionError = '';
 let toastTimer;
+const maxStockEstimate = 10_000_000;
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -463,7 +464,7 @@ function openCalibration(data, color, { review = false, returnToTrial = false } 
   const top = node('div', 'stat-line');
   top.append(colorDot(color, true), node('p', 'detail', (color.name || color.family) + ' · ' +
     (color.counted ? '当前约 ' + number(color.stock) + ' 颗' : '未盘点')));
-  content.append(top, node('p', 'detail drawer-choice', '核对盒内和余袋的合计估量。'));
+  content.append(top);
   if (/^[⚠💡]/u.test(color.warning)) content.append(node('p', 'notice', color.warning.startsWith('⚠') ? warningReason(color) : color.warning));
   if (review && !reviewing) content.append(node('p', 'notice', '豆仓接口升级后，这里可以连同实物核对一起保存。'));
   const levels = node('div', 'levels');
@@ -482,14 +483,34 @@ function openCalibration(data, color, { review = false, returnToTrial = false } 
     levels.append(el);
   }
   content.append(levels);
-  const details = node('details', 'inline-details');
   const exact = input('number', color.stock);
-  details.append(node('summary', '', '输入具体颗数'), label('盒内与余袋合计', exact),
+  exact.id = 'calibration-quantity';
+  exact.max = String(maxStockEstimate);
+  exact.required = true;
+  const caption = node('label', 'detail', '盒内和余袋合计（颗）');
+  caption.htmlFor = exact.id;
+  const workingQty = () => exact.validity.valid ? exact.valueAsNumber : color.stock;
+  const adjust = delta => {
+    exact.value = String(Math.max(0, Math.min(maxStockEstimate, workingQty() + delta)));
+    updateStepButtons();
+  };
+  const minus = button('−50', 'button secondary', () => adjust(-50));
+  minus.setAttribute('aria-label', '减少 50 颗');
+  const plus = button('+50', 'button secondary', () => adjust(50));
+  plus.setAttribute('aria-label', '增加 50 颗');
+  const updateStepButtons = () => {
+    minus.disabled = workingQty() <= 0;
+    plus.disabled = workingQty() >= maxStockEstimate;
+  };
+  exact.addEventListener('input', updateStepButtons);
+  updateStepButtons();
+  const stepper = node('div', 'quantity-stepper');
+  stepper.append(minus, exact, plus);
+  content.append(caption, stepper,
     actions(button(reviewing ? '更新估量并确认' : '应用估量', 'button primary', () => {
-      if (exact.value === '' || !exact.validity.valid) return notice('请填非负整数颗数');
-      save(Number(exact.value));
+      if (!exact.reportValidity()) return notice('请填有效的整数颗数');
+      save(exact.valueAsNumber);
     })));
-  content.append(details);
   if (returnToTrial) content.append(button('返回试拼', 'text-button', openTrial));
   showDialog(color.code + (reviewing ? ' 实物核对' : ' 档位校准'), content);
 }
@@ -776,41 +797,74 @@ function openPatternDetails(data, pattern) {
 
 function openFinish(data, pattern) {
   const content = node('div');
-  const expectedDeduct = pattern.items.reduce((sum, it) => sum + Math.ceil(it.qty * (1 + data.config.lossRate)), 0);
-  content.append(node('p', 'detail', pattern.name + ' · 默认损耗 ' + Math.round(data.config.lossRate * 100) +
-    '% · 预计扣 ' + number(expectedDeduct) + ' 颗'));
-  const controls = [];
-  const seen = new Set();
-  for (const item of pattern.items.filter(it => it.recent)) {
-    if (seen.has(item.code)) continue;
-    seen.add(item.code);
-    const part = node('div', 'line');
-    const select = node('select', 'input');
-    select.setAttribute('aria-label', item.code + ' 结账方式');
-    for (const [value, text] of [['', '请选择结账方式'], ['usage', '按本图用量扣减'], ['stock', '按完工后实物估量结账']]) {
-      const opt = node('option', '', text);
-      opt.value = value;
-      select.append(opt);
-    }
-    const amount = input('number');
-    amount.placeholder = '盒内与余袋合计';
-    amount.hidden = true;
-    select.addEventListener('change', () => { amount.hidden = select.value !== 'stock'; });
-    part.append(node('p', 'detail', item.code + ' · ' + stamp(item.recent.at) + ' 校准' +
-      (item.recent.qty == null ? '' : '为 ' + number(item.recent.qty) + ' 颗')), select, amount);
-    content.append(part);
-    controls.push({ code: item.code, select, amount });
+  const loss = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 }).format(data.config.lossRate);
+  const summary = node('p', 'finish-summary');
+  summary.setAttribute('aria-live', 'polite');
+  content.append(node('p', 'detail', pattern.name + ' · 默认损耗 ' + loss), summary);
+
+  const deductions = new Map();
+  const recent = new Map();
+  for (const item of pattern.items) {
+    deductions.set(item.code, (deductions.get(item.code) || 0) + Math.ceil(item.qty * (1 + data.config.lossRate)));
+    if (item.recent && !recent.has(item.code)) recent.set(item.code, item.recent);
   }
-  content.append(actions(button('确认完工', 'button primary', () => {
-    if (controls.some(c => !c.select.value || (c.select.value === 'stock' && (c.amount.value === '' || !c.amount.validity.valid)))) {
-      return notice('请先核对近期校准的颜色');
+
+  const controls = [];
+  const exceptions = node('details', 'inline-details finish-exceptions');
+  const exceptionTitle = node('summary', '', '按实物余量结账');
+  const confirm = button('按图纸用量确认完工', 'button primary finish-confirm', () => {
+    const selected = controls.filter(c => c.check.checked);
+    const invalid = selected.find(c => c.amount.value === '' || !c.amount.validity.valid);
+    if (invalid) {
+      exceptions.open = true;
+      invalid.amount.focus();
+      return notice('请填写 ' + invalid.code + ' 完工后实物余量');
     }
-    const overrides = Object.fromEntries(controls.filter(c => c.select.value === 'stock')
-      .map(c => [c.code, Number(c.amount.value)]));
     void enqueue('finish', {
-      patternId: pattern.id, name: pattern.name, expected: pattern.finishVersion, reviewed: controls.map(c => c.code), overrides
+      patternId: pattern.id, name: pattern.name, expected: pattern.finishVersion, reviewed: [...recent.keys()],
+      overrides: Object.fromEntries(selected.map(c => [c.code, c.amount.valueAsNumber]))
     });
-  }, !pattern.items.length)));
+  }, !pattern.items.length);
+  const updateSummary = () => {
+    const physical = new Set(controls.filter(c => c.check.checked).map(c => c.code));
+    let qty = 0;
+    for (const [code, dose] of deductions) if (!physical.has(code)) qty += dose;
+    summary.textContent = '按图纸用量需扣 ' + number(qty) + ' 颗' +
+      (physical.size ? ' · ' + physical.size + ' 色按实物余量结账' : '');
+    exceptionTitle.textContent = '按实物余量结账' + (physical.size ? ' · 已选 ' + physical.size + ' 色' : '');
+    confirm.textContent = physical.size ? '确认完工' : '按图纸用量确认完工';
+  };
+
+  if (recent.size) {
+    const colors = new Map(data.colors.map(color => [color.code, color]));
+    content.append(node('p', 'detail', recent.size + ' 色近期校准过。已经按拼完后的余量更新过的颜色，可以在下方单独处理。'));
+    exceptions.append(exceptionTitle);
+    for (const [code, history] of recent) {
+      const current = colors.get(code);
+      const part = node('div', 'line');
+      const check = input('checkbox');
+      const choice = node('label', 'row-action');
+      choice.append(check, node('strong', '', code), node('span', 'detail', '用实物余量'));
+      const amount = input('number', current?.counted ? current.stock : '');
+      amount.max = String(maxStockEstimate);
+      amount.required = true;
+      const field = label('完工后实物余量（颗）', amount);
+      amount.setAttribute('aria-label', code + ' 完工后实物余量');
+      field.hidden = true;
+      check.addEventListener('change', () => {
+        field.hidden = !check.checked;
+        updateSummary();
+      });
+      part.append(choice, node('p', 'detail', stamp(history.at) + ' 校准' +
+        (history.qty == null ? '' : '为 ' + number(history.qty) + ' 颗')), field);
+      controls.push({ code, check, amount });
+      exceptions.append(part);
+    }
+    content.append(exceptions);
+  }
+  if (!pattern.items.length) content.append(node('p', 'detail', '这张图纸暂无色号用量明细。'));
+  updateSummary();
+  content.append(actions(confirm));
   showDialog('完工核销', content);
 }
 

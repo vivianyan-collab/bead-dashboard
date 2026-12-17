@@ -1,4 +1,4 @@
-const CACHE = 'beanbox-assets-v2';
+const CACHE = 'beanbox-assets-v3';
 const assets = ['./', './index.html', './styles.css', './app.mjs', './model.mjs', './storage.mjs', './trial-model.mjs'];
 const allowed = new Set(assets.map(path => new URL(path, self.registration.scope).href));
 const optional = new Set(['./ocr.mjs', ...[
@@ -6,7 +6,8 @@ const optional = new Set(['./ocr.mjs', ...[
 ].map(path => './vendor/tesseract/' + path)].map(path => new URL(path, self.registration.scope).href));
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(assets)).then(() => self.skipWaiting()));
+  const freshAssets = [...allowed].map(url => new Request(url, { cache: 'reload' }));
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(freshAssets)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', event => {

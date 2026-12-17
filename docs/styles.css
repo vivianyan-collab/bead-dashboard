@@ -255,7 +255,6 @@ dialog::backdrop { background: #39292269; }
   z-index: 2;
 }
 #dialog-body { padding-top: 12px; }
-.drawer-choice { margin: 10px 0 4px; }
 .levels { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin: 12px 0; }
 .level {
   border: 1px solid var(--line);
@@ -268,6 +267,21 @@ dialog::backdrop { background: #39292269; }
   min-height: 58px;
 }
 .level small { font-size: .68rem; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); }
+.quantity-stepper {
+  display: grid;
+  grid-template-columns: minmax(64px, 1fr) minmax(0, 1.75fr) minmax(64px, 1fr);
+  gap: 8px;
+  margin-top: 5px;
+}
+.quantity-stepper .number-field { width: 100%; text-align: center; font-weight: 650; }
+.quantity-stepper .button { min-height: 44px; color: var(--accent-dark); }
+.quantity-stepper input::-webkit-inner-spin-button, .quantity-stepper input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.finish-summary { margin: 4px 0 8px; font-weight: 700; line-height: 1.45; }
+.finish-exceptions > summary { min-height: 44px; padding-block: 11px; }
+.finish-confirm { min-height: 44px; }
 .field { display: grid; gap: 5px; margin: 10px 0; font-size: .88rem; }
 .error-text { color: var(--rust); }
 .trial-form > .detail { margin-top: 6px; }
