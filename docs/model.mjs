@@ -61,14 +61,46 @@ export function colorsToReview(colors) {
     .sort((a, b) => Number(a.warning?.includes('略多') || false) - Number(b.warning?.includes('略多') || false) || sortCodes(a, b));
 }
 
+export function groupPatterns(patterns) {
+  const groups = { plan: [], wish: [], done: [], archive: [], ready: [] };
+  for (const pattern of patterns) {
+    if (pattern.state === '已完工') groups.done.push(pattern);
+    else if (pattern.archived) groups.archive.push(pattern);
+    else {
+      groups[pattern.checked ? 'plan' : 'wish'].push(pattern);
+      if (!pattern.pending && pattern.readiness.startsWith('单独可拼')) groups.ready.push(pattern);
+    }
+  }
+  groups.done.sort((a, b) => (b.finishedAt || '').localeCompare(a.finishedAt || '') || collator.compare(b.id, a.id));
+  return groups;
+}
+
+// 采购包数来自表格。只有备拼用色实际依赖在途数量时，才显示「等到货」。
+export function planSummary(data, reviewCount) {
+  const { patterns, mustBuy, safety } = data.proposal;
+  if (mustBuy.length) return { kind: 'buy', title: '还需补买' };
+  if (!patterns) return { kind: 'empty', title: '选一张想拼的图' };
+  if (reviewCount) return { kind: 'check', title: '先核对实物' };
+  const needed = data.colors.filter(c => c.need > 0);
+  if (!needed.length || needed.some(c => !c.counted || c.stock + c.transit < c.need)) {
+    return { kind: 'check', title: '待核对用量' };
+  }
+  const waiting = needed.filter(c => c.stock < c.need);
+  if (waiting.length) return { kind: 'waiting', title: waiting.length + ' 色等到货 · 无需补买' };
+  return { kind: 'ready', title: safety.length ? '现货够拼 · 备用可选' : '材料已备齐 · 无需补买' };
+}
+
 export function overlay(snapshot, queue) {
   if (!snapshot) return null;
   const colors = new Map(snapshot.colors.map(c => [c.code, { ...c }]));
   const patterns = new Map(snapshot.patterns.map(p => [p.id, { ...p }]));
   let draft = snapshot.drafts.at(-1);
   const transit = snapshot.transit.map(order => ({ ...order }));
+  const reversing = new Set(queue.filter(op => op.action === 'setPlan' && op.args.mode === 'undoMove' && !op.blocked)
+    .map(op => op.args.sourceId));
   for (const op of queue) {
     const args = op.args;
+    if (reversing.has(op.id)) continue;
     if (op.action === 'calibrate' && colors.has(normalizeCode(args.code))) {
       const color = colors.get(normalizeCode(args.code));
       color.pending = true;
@@ -83,18 +115,35 @@ export function overlay(snapshot, queue) {
         color.tier = args.qty === 0 ? '缺货' : args.qty < 250 ? '快没了' : args.qty < 600 ? '半格' : '充足';
       }
     }
-    if (['setPlan', 'finish'].includes(op.action) && patterns.has(args.patternId)) {
-      const pattern = patterns.get(args.patternId);
+    const pattern = patterns.get(args.patternId);
+    if (op.action === 'finish' && pattern) {
       pattern.pending = true;
-      if (op.action === 'setPlan' && !op.blocked) pattern.checked = args.checked;
-      if (op.action === 'finish') pattern.finishing = true;
+      pattern.pendingLabel = op.blocked ? '待复核' : args.undo ? '撤销待同步' : '完工待同步';
     }
-    if (op.action === 'setPlan' && args.patternDraft) {
-      const { name, size, items } = args.patternDraft;
-      patterns.set(op.id, {
-        id: op.id, name, size, items, total: items.reduce((sum, it) => sum + it.qty, 0), checked: true,
-        state: '待制作', readiness: op.blocked ? '导入待复核' : '导入待同步', pending: true, importing: true
-      });
+    if (op.action === 'setPlan') {
+      if (args.mode === 'undoMove') {
+        const target = [...patterns.values()].find(p => p.lastMove === args.sourceId);
+        if (target && !op.blocked) Object.assign(target, args.previous, { pending: true });
+      } else if (args.patternDraft || args.mode === 'repeat') {
+        const source = args.patternDraft || pattern;
+        if (!source) continue;
+        if (pattern) pattern.pending = true;
+        const waiting = pattern && [...patterns.values()].find(p => p.recipe === pattern.recipe &&
+          p.state === '待制作' && !p.checked);
+        if (waiting && !op.blocked) {
+          Object.assign(waiting, { pending: true, checked: true, archived: false });
+        } else if (!op.blocked) {
+          patterns.set(op.id, {
+            id: op.id, name: source.name, size: source.size, items: source.items,
+            total: source.items.reduce((sum, it) => sum + it.qty, 0), checked: args.checked !== false,
+            state: '待制作', readiness: '待同步', pending: true, recipe: source.recipe
+          });
+        }
+      } else if (pattern) {
+        pattern.pending = true;
+        if (op.blocked) pattern.pendingLabel = '待复核';
+        else Object.assign(pattern, { checked: args.checked, archived: Boolean(args.archived) });
+      }
     }
     if (op.action === 'saveDraft') {
       draft = { localId: op.id, items: args.items, packSize: args.packSize, pending: true, blocked: op.blocked };
@@ -127,13 +176,24 @@ export function overlay(snapshot, queue) {
 
 function target(action, args) {
   if (action === 'calibrate') return 'color:' + normalizeCode(args.code);
-  if (action === 'setPlan' && args.patternId) return 'pattern:' + args.patternId;
+  if (action === 'setPlan' && !args.mode && args.patternId) return 'pattern:' + args.patternId;
   return '';
 }
 
 export function appendIntent(device, action, args, id, created = new Date().toISOString()) {
   if (!device.snapshot?.book || !device.connection) throw new Error('请先连接并同步一次豆仓');
   const queue = device.queue.slice();
+  if (action === 'setPlan' && args.mode === 'undoMove') {
+    const source = queue.find(item => item.id === args.sourceId);
+    if (source && !source.attempted) {
+      return { ...device, queue: queue.filter(item => item.id !== source.id) };
+    }
+    if (source?.blocked) throw new Error('原操作待复核，请查看同步记录');
+  }
+  if (args.patternId && (action === 'finish' || args.mode) &&
+      queue.some(op => op.args.patternId === args.patternId)) {
+    throw new Error('这张图纸有操作待同步，请先查看同步记录');
+  }
   const key = target(action, args);
   const previous = key && queue.findLast(item => target(item.action, item.args) === key);
   const entry = { id, book: device.snapshot.book, action, args: { ...args }, created };
@@ -152,8 +212,13 @@ export function describe(op) {
   const a = op.args;
   switch (op.action) {
     case 'calibrate': return a.code + (a.review ? ' 核对实物' : ' 校准为 ' + number(a.qty) + ' 颗');
-    case 'setPlan': return (a.patternDraft?.name || a.name || a.patternId) + (a.checked ? ' 加入备料' : ' 移出备料');
-    case 'finish': return (a.name || a.patternId) + ' 标记完工';
+    case 'setPlan': {
+      const name = a.patternDraft?.name || a.name || a.patternId;
+      if (a.mode === 'undoMove') return name + ' 撤销计划操作';
+      if (a.mode === 'repeat') return name + ' 再拼一次';
+      return name + (a.archived ? ' 归档' : a.checked ? ' 加入备拼计划' : ' 移入心愿清单');
+    }
+    case 'finish': return (a.name || a.patternId) + (a.undo ? ' 撤销完工' : ' 标记完工');
     case 'saveDraft': return '保存采购草稿';
     case 'payDraft': return (a.orderId || '本机草稿') + ' 确认已付款';
     case 'receive': return a.orderId + (a.all ? ' 全部收齐' : ' 登记实收');

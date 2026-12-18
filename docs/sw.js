@@ -1,4 +1,4 @@
-const CACHE = 'beanbox-assets-v3';
+const CACHE = 'beanbox-assets-v4';
 const assets = ['./', './index.html', './styles.css', './app.mjs', './model.mjs', './storage.mjs', './trial-model.mjs'];
 const allowed = new Set(assets.map(path => new URL(path, self.registration.scope).href));
 const optional = new Set(['./ocr.mjs', ...[

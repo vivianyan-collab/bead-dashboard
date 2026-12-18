@@ -1,12 +1,12 @@
 import { readDevice, updateDevice } from './storage.mjs';
-import { appendIntent, colorsToReview, describe, draftDifferences, filterColors, isLow, normalizeCode, number, overlay,
-  selectedItems, sortCodes, swatch, warningReason, yen } from './model.mjs';
+import { appendIntent, colorsToReview, describe, draftDifferences, filterColors, groupPatterns, isLow, normalizeCode,
+  number, overlay, planSummary, selectedItems, sortCodes, swatch, warningReason, yen } from './model.mjs';
 import { assessPattern, parseLegend, readLegend } from './trial-model.mjs';
 
 const $ = id => document.getElementById(id);
 const dialog = $('sheet-dialog');
 const contents = $('dashboard');
-const view = { filter: 'all', query: '', done: false, readyOnly: false, safety: new Set(),
+const view = { filter: 'all', query: '', section: 'plan', safety: new Set(),
   draftId: null, showColors: false, showReview: false };
 const trial = { text: '', total: '', colorCount: '', name: '', size: '', photo: null, url: '',
   top: '65', bottom: '100', hints: '', started: false, busy: false, refresh: null };
@@ -84,12 +84,26 @@ function stamp(value) {
   }).format(d);
 }
 
-function notice(message) {
+function notice(message, undo) {
   const el = $('toast');
-  el.textContent = message;
+  el.replaceChildren(node('span', '', message));
+  if (undo) el.append(button('撤销', 'toast-undo', undo));
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 2900);
+  toastTimer = setTimeout(() => { el.hidden = true; }, undo ? 8000 : 2900);
+}
+
+function offerPlanUndo(args, sourceId) {
+  const name = args.patternDraft?.name || args.name;
+  const destination = args.archived ? '已归档' :
+    args.checked || args.mode === 'repeat' ? '已加入备拼计划' : '已移入心愿清单';
+  const previous = args.previous || { checked: false, archived: true };
+  notice(name + ' ' + destination, () => {
+    void enqueue('setPlan', { mode: 'undoMove', name, sourceId, previous }, () => {
+      if (args.mode === 'repeat') view.section = 'done';
+      else if (args.previous) view.section = previous.archived ? 'archive' : previous.checked ? 'plan' : 'wish';
+    });
+  });
 }
 
 function showDialog(title, body) {
@@ -152,13 +166,16 @@ function render() {
   const hadFocus = document.activeElement?.id === 'color-search';
   const caret = hadFocus ? document.activeElement.selectionStart : null;
   const review = colorsToReview(data.colors);
-  const hasPurchase = data.proposal.mustBuy.length || data.proposal.safety.length || data.draft;
+  const groups = groupPatterns(data.patterns);
   const panels = [];
+  if (!data.features?.patternPlans) {
+    panels.push(node('p', 'card notice', '同步新版豆仓后可使用再拼和撤销。若一直显示此提示，请更新 WebAppApi.gs 的部署版本。'));
+  }
   if (review.length) panels.push(reviewCard(data, review));
-  if (hasPurchase) panels.push(purchaseCard(data, review.length));
-  panels.push(trialEntry(!review.length && !hasPurchase), metricsCard(data));
+  panels.push(purchaseCard(data, review.length), trialEntry(!review.length && !data.proposal.mustBuy.length),
+    metricsCard(data, groups.ready.length));
   if (data.transit.length) panels.push(receivingCard(data));
-  panels.push(inventoryCard(data), patternCard(data));
+  panels.push(inventoryCard(data), patternCard(data, groups));
   contents.replaceChildren(...panels);
   const search = $('color-search');
   if (hadFocus && search) {
@@ -194,10 +211,36 @@ function shippingLabel(data, packs) {
 }
 
 function purchaseCard(data, reviewCount) {
-  const { element, head } = box('本轮采购', 'purchase', 'purchase-card');
-  const { mustBuy, safety } = data.proposal;
+  const { mustBuy, safety, patterns } = data.proposal;
+  const stale = device.queue.length || connectionError || !navigator.onLine;
+  // 只在同步完成后给出新结论，避免把手机上的新库存和上一次表格需求混在一起。
+  const conclusion = device.queue.length
+    ? planSummary(device.snapshot, colorsToReview(device.snapshot.colors).length)
+    : planSummary(data, reviewCount);
+  if (!mustBuy.length) {
+    const card = node('section', 'card plan-summary summary-' + (stale ? 'check' : conclusion.kind));
+    card.id = 'purchase';
+    const waiting = conclusion.kind === 'waiting' && data.transit.length;
+    const empty = conclusion.kind === 'empty';
+    const open = button('', 'entry-button', () => {
+      if (waiting) jump('receiving');
+      else if (conclusion.kind === 'check' && reviewCount) jump('review');
+      else showPatterns(empty ? 'wish' : 'plan');
+    });
+    const count = stale ? '上次同步 · ' + patterns + ' 张备拼' : patterns + ' 张备拼';
+    open.append(node('span', 'summary-count', count), node('strong', '', conclusion.title), node('span', 'chevron', '›'));
+    card.append(open);
+    if (safety.length || data.draft) {
+      const details = [];
+      if (safety.length) details.push(safety.length + ' 色可选备用');
+      if (data.draft) details.push(data.draft.pendingPayment ? '付款待同步' : '查看已保存草稿');
+      card.append(button(details.join(' · ') + ' ›', 'text-button', () => openPurchase(data)));
+    }
+    return card;
+  }
+  const { element, head } = box(patterns + ' 张备拼 · 还需补买', 'purchase', 'purchase-card');
   const base = packsOf(mustBuy);
-  if (reviewCount || device.queue.length || connectionError) head.append(badge('暂估', 'warn'));
+  if (reviewCount || stale) head.append(badge(stale ? '上次同步' : '暂估', 'warn'));
   element.append(node('p', 'purchase-total mono', base ? '必买 ' + base + ' 包 · ' + yen(base * data.config.packPrice) : '暂无必买'));
   if (safety.length) {
     const what = safety.length === 1 ? safety[0].code + ' 可加 1 包' : safety.length + ' 色各可加 1 包';
@@ -329,14 +372,13 @@ function openPayment(data, draft) {
   showDialog('核对已付款清单', content);
 }
 
-function metricsCard(data) {
+function metricsCard(data, readyCount) {
   const section = node('section', 'status-links');
   section.setAttribute('aria-label', '豆仓状态');
   const values = [
     ['在途待收', data.transit.length, '单', () => jump('receiving')],
     ['偏少／已空', data.colors.filter(isLow).length, '色', () => chooseColors('low')],
-    ['单独可拼', data.patterns.filter(p => p.state === '待制作' && p.readiness.startsWith('单独可拼')).length,
-      '张', () => { view.done = false; view.readyOnly = true; render(); jump('patterns'); }]
+    ['单独可拼', readyCount, '张', () => showPatterns('ready')]
   ];
   for (const [title, value, unit, handler] of values) {
     if (value) section.append(button(title + ' ' + number(value) + ' ' + unit, 'chip', handler));
@@ -440,7 +482,8 @@ function inventoryCard(data) {
   };
   search.addEventListener('input', () => { view.query = search.value; drawRows(); });
   const filters = node('div', 'filters');
-  const tabs = [['shortage', '缺口待买'], ['low', '偏少或已空'], ['uncounted', '未盘点'], ['all', '全部 ' + data.colors.length + ' 色']];
+  const tabs = [['shortage', '待买 ' + data.proposal.mustBuy.length + ' 色'], ['low', '偏少或已空'],
+    ['uncounted', '未盘点'], ['all', '全部 ' + data.colors.length + ' 色']];
   for (const [key, text] of tabs) {
     const el = button(text, 'chip', () => {
       view.filter = key;
@@ -718,81 +761,222 @@ function trialJudgement(data, parsed) {
     size.maxLength = 32;
     name.addEventListener('input', () => { trial.name = name.value; });
     size.addEventListener('input', () => { trial.size = size.value; });
-    const submit = button('确认加入本轮备料', 'button secondary', () => {
+    const submit = checked => {
       if (!trial.name.trim()) { name.focus(); return notice('给这张图纸起个名字'); }
       const patternDraft = {
         name: trial.name.trim(), size: trial.size.trim(), items: parsed.items,
         total: parsed.total, colorCount: parsed.items.length
       };
-      void enqueue('setPlan', { checked: true, patternDraft }, () => {
+      void enqueue('setPlan', { checked, patternDraft }, () => {
+        view.section = checked ? 'plan' : 'wish';
         resetTrialPhoto();
         trial.text = trial.total = trial.colorCount = trial.name = trial.size = trial.hints = '';
         trial.started = false;
       });
-    });
-    save.append(node('summary', '', '加入本轮备料'), label('图纸名称', name), label('尺寸（选填）', size), actions(submit));
+    };
+    const choices = actions(button('加入备拼计划', 'button primary', () => submit(true)));
+    if (data.features.patternPlans) choices.append(button('存入心愿清单', 'button secondary', () => submit(false)));
+    save.append(node('summary', '', '保存图纸'), label('图纸名称', name), label('尺寸（选填）', size), choices);
     panel.append(save);
   }
   return panel;
 }
 
-function patternCard(data) {
-  const { element, head } = box('图纸备料与完工', 'patterns');
-  head.append(button(view.done ? '看待制作' : '看已完工', 'compact', () => {
-    view.done = !view.done;
-    view.readyOnly = false;
-    render();
-  }));
-  if (view.readyOnly) element.append(button('当前显示单独可拼 · 查看全部', 'chip', () => {
-    view.readyOnly = false;
-    render();
-  }));
-  const patterns = data.patterns.filter(p => view.done ? p.state === '已完工' : p.state !== '已完工' &&
-    (!view.readyOnly || p.readiness.startsWith('单独可拼')));
-  if (!patterns.length) element.append(node('p', 'detail empty', view.done ? '暂无已完工图纸' : '暂无符合条件的待制作图纸'));
-  for (const pattern of patterns) {
-    const item = node('article', 'line pattern-row');
-    const header = node('div', 'spread');
-    const title = node('div', 'two-line');
-    title.append(node('h3', '', pattern.name || pattern.id), node('p', 'detail',
-      [pattern.size, number(pattern.total) + ' 颗'].filter(Boolean).join(' · ')));
-    const status = pattern.finishing ? '完工待同步' :
-      pattern.state === '已完工' ? '已完工' : pattern.readiness || '待制作';
-    const missing = pattern.items.filter(it => ['还需采购', '待盘点', '到货可拼'].includes(it.status));
-    const short = status.startsWith('还需采购') ? '缺 ' + missing.filter(it => it.status === '还需采购').length + ' 色' :
-      status.startsWith('单独可拼') ? '可单独拼' : status.startsWith('到货后可拼') ? '到货后可拼' :
-        status.startsWith('待盘点') ? '待盘点' : status;
-    header.append(title, pattern.state === '已完工' || pattern.importing ? badge(short, 'neutral') :
-      button(short + ' ›', 'status-button ' + (missing.length ? 'warm' : ''), () => openPatternDetails(data, pattern)));
-    item.append(header);
-    if (pattern.state !== '已完工' && !pattern.importing) {
-      const row = node('div', 'spread');
-      const check = input('checkbox');
-      check.checked = pattern.checked;
-      check.disabled = pattern.finishing;
-      check.addEventListener('change', () => void enqueue('setPlan', {
-        patternId: pattern.id, expected: pattern.version, checked: check.checked, name: pattern.name
-      }));
-      const checkLabel = node('label', 'row-action detail');
-      checkLabel.append(check, node('span', '', pattern.pending && !pattern.finishing ? '备料待同步' : '纳入本轮采购'));
-      row.append(checkLabel);
-      item.append(row);
+function showPatterns(section) {
+  view.section = section;
+  render();
+  jump('patterns');
+}
+
+function patternCard(data, groups) {
+  const { element, head } = box('我的图纸', 'patterns');
+  const section = view.section;
+  if (section === 'archive' || section === 'ready') {
+    head.append(button('返回图纸', 'text-button', () => showPatterns(section === 'archive' ? 'wish' : 'plan')));
+    element.append(node('p', 'detail', section === 'archive' ? '已归档 · ' + groups.archive.length + ' 张' :
+      '可单独拼 · 包含备拼计划和心愿清单'));
+  } else {
+    if (groups.archive.length) head.append(button('已归档 ' + groups.archive.length + ' ›', 'text-button',
+      () => showPatterns('archive')));
+    const tabs = node('div', 'pattern-tabs');
+    for (const [key, name] of [['plan', '备拼计划'], ['wish', '心愿清单'], ['done', '已完工']]) {
+      const tab = button('', 'pattern-tab', () => {
+        view.section = key;
+        render();
+      });
+      tab.append(node('span', '', name), node('span', 'tab-count', groups[key].length));
+      tab.setAttribute('aria-pressed', String(key === section));
+      tabs.append(tab);
     }
+    element.append(tabs);
+  }
+  const patterns = groups[section];
+  if (!patterns.length) {
+    const empty = {
+      plan: '暂时没有备拼图纸', wish: '还没有收藏图纸', done: '完成的图纸会留在这里',
+      ready: '当前没有可单独拼的图纸', archive: '归档为空'
+    };
+    element.append(node('p', 'detail empty', empty[section]));
+    if (section === 'plan' && groups.wish.length) {
+      element.append(button('去心愿清单选图 ›', 'text-button', () => showPatterns('wish')));
+    } else if (section === 'wish' || section === 'plan') {
+      element.append(button('试拼一张图 ›', 'text-button', openTrial));
+    }
+  }
+  const times = new Map();
+  for (const item of groups.done) {
+    if (item.recipe) times.set(item.recipe, (times.get(item.recipe) || 0) + 1);
+  }
+  for (const pattern of patterns) {
+    const item = node('article', 'pattern-row');
+    const info = node('div', 'pattern-info');
+    const title = pattern.name || pattern.id;
+    const meta = node('div', 'pattern-meta');
+    if (pattern.state === '已完工') {
+      meta.append(node('span', '', pattern.finishedAt ? pattern.finishedAt.slice(0, 10).replace(/-/g, '/') : '已完工'));
+      if (times.get(pattern.recipe) > 1) meta.append(node('span', '', '共拼 ' + times.get(pattern.recipe) + ' 次'));
+    } else {
+      meta.append(patternStatus(pattern));
+      if (pattern.size) meta.append(node('span', '', pattern.size));
+    }
+    meta.append(node('span', 'mono', number(pattern.total) + ' 颗'));
+    info.append(node('h3', '', title), meta);
+    const more = button('···', 'pattern-more', () => openPatternDetails(data, pattern));
+    more.setAttribute('aria-label', title + ' 更多操作');
+    item.append(info, patternAction(data, pattern), more);
     element.append(item);
   }
   return element;
 }
 
+function patternStatus(pattern) {
+  const status = pattern.readiness || '';
+  if (status.startsWith('单独可拼')) return badge('单独可拼', 'available');
+  if (status.startsWith('到货后可拼')) return badge('等到货', 'waiting');
+  if (status.startsWith('待盘点')) return badge('待核对', 'verify');
+  if (status.startsWith('还需采购')) {
+    const count = pattern.items.filter(it => it.status === '还需采购').length;
+    return badge(count ? '缺 ' + count + ' 色' : '缺材料', 'warn');
+  }
+  return badge(pattern.pending ? '同步中' : '待核对', 'neutral');
+}
+
+function patternAction(data, pattern) {
+  const done = pattern.state === '已完工';
+  if (pattern.pending) return button(pattern.pendingLabel || '待同步', 'text-button', openQueue);
+  if (done) return button('再拼一次', 'pattern-action', () => repeatPattern(pattern), !data.features?.patternPlans || !pattern.items.length);
+  if (pattern.archived) return button('恢复', 'pattern-action', () => movePattern(pattern, false));
+  if (pattern.checked) return button('完工', 'pattern-action finish-action', () => openFinish(data, pattern));
+  return button('加入计划', 'pattern-action', () => movePattern(pattern, true));
+}
+
+function movePattern(pattern, checked, archived = false) {
+  void enqueue('setPlan', {
+    mode: 'move', patternId: pattern.id, expected: pattern.version, name: pattern.name, checked, archived,
+    previous: { checked: pattern.checked, archived: Boolean(pattern.archived) }
+  });
+}
+
+function repeatPattern(pattern) {
+  const repeat = () => void enqueue('setPlan', {
+    mode: 'repeat', patternId: pattern.id, expected: pattern.repeatVersion, name: pattern.name,
+    confirmExtra: pattern.activeCopies > 0
+  }, () => { view.section = 'plan'; });
+  if (!pattern.activeCopies) return repeat();
+  const content = node('div');
+  content.append(node('p', 'notice', '《' + pattern.name + '》已有 ' + pattern.activeCopies +
+    ' 份在备拼计划里。再加一份后，将按 ' + (pattern.activeCopies + 1) + ' 份计算用量。'),
+    actions(button('查看计划', 'button secondary', () => { dialog.close(); showPatterns('plan'); }),
+      button('再加一份', 'button primary', repeat)));
+  showDialog('这张图已在计划中', content);
+}
+
 function openPatternDetails(data, pattern) {
   const content = node('div');
-  content.append(node('p', 'detail', pattern.readiness));
-  for (const item of pattern.items.filter(it => ['还需采购', '待盘点', '到货可拼'].includes(it.status))) {
-    const row = node('div', 'line spread');
-    row.append(node('strong', '', item.code), node('span', 'detail', item.status + ' · 用 ' + number(item.qty) + ' 颗'));
-    content.append(row);
+  const done = pattern.state === '已完工';
+  const info = [pattern.id, pattern.size, number(pattern.total) + ' 颗'].filter(Boolean);
+  content.append(node('p', 'detail', info.join(' · ')));
+  if (done) {
+    if (pattern.finishedAt) content.append(node('p', 'detail', pattern.finishedAt + ' 完工'));
+  } else {
+    content.append(node('p', 'detail', pattern.readiness));
+    for (const item of pattern.items.filter(it => ['还需采购', '待盘点', '到货可拼'].includes(it.status))) {
+      const row = node('div', 'line spread');
+      row.append(node('strong', '', item.code), node('span', 'detail', item.status + ' · 用 ' + number(item.qty) + ' 颗'));
+      content.append(row);
+    }
   }
-  content.append(actions(button('标记完工', 'button secondary', () => openFinish(data, pattern), pattern.finishing)));
+  if (pattern.pending) content.append(actions(button('查看同步记录', 'button secondary', openQueue)));
+  else if (done) {
+    if (pattern.undo) content.append(actions(button('撤销本次完工', 'button secondary', () => openUndoFinish(data, pattern))));
+    else content.append(node('p', 'notice timeout-note', '这次完工缺少可核对的扣减记录，暂时无法自动撤销。'));
+  } else if (pattern.checked) {
+    content.append(actions(button('移回心愿清单', 'button secondary', () => movePattern(pattern, false)),
+      button('标记完工', 'button primary', () => openFinish(data, pattern))));
+  } else if (pattern.archived) {
+    content.append(actions(button('恢复到心愿清单', 'button secondary', () => movePattern(pattern, false))));
+  } else if (data.features?.patternPlans) {
+    content.append(actions(button('归档图纸', 'button secondary', () => movePattern(pattern, false, true)),
+      button('加入备拼计划', 'button primary', () => movePattern(pattern, true))));
+  }
+  if (pattern.items.length) {
+    const details = node('details', 'inline-details');
+    details.append(node('summary', '', '用量明细 · ' + pattern.items.length + ' 色'));
+    const colors = new Map(data.colors.map(c => [c.code, c]));
+    for (const item of pattern.items) {
+      const line = node('div', 'purchase-line');
+      if (colors.has(item.code)) line.append(colorDot(colors.get(item.code)));
+      line.append(node('strong', '', item.code), node('span', 'mono', number(item.qty) + ' 颗'));
+      details.append(line);
+    }
+    content.append(details);
+  }
   showDialog(pattern.name || pattern.id, content);
+}
+
+function openUndoFinish(data, pattern) {
+  const { undo } = pattern;
+  const content = node('div');
+  const inputs = new Map();
+  const destination = undo.checked ? '备拼计划' : '心愿清单';
+  content.append(node('h3', '', pattern.name), node('p', 'detail', pattern.finishedAt + ' 完工'),
+    node('p', 'finish-summary', '移回' + destination + '，重新计算备料需求。'));
+  if (pattern.activeCopies && undo.checked) {
+    content.append(node('p', 'notice timeout-note', '计划里已有同款。撤销后将有 ' +
+      (pattern.activeCopies + 1) + ' 份一起备料。'));
+  }
+  if (undo.automatic) content.append(node('p', 'detail', undo.automatic + ' 色将恢复到本次完工前的库存。'));
+  if (undo.changed.length) {
+    content.append(node('p', 'notice timeout-note', '以下 ' + undo.changed.length +
+      ' 色后来有变动，或需复核原记录。请核对盒子和余袋，填写现在的合计颗数。'));
+    const colors = new Map(data.colors.map(c => [c.code, c]));
+    for (const code of undo.changed) {
+      const color = colors.get(code);
+      const field = input('number');
+      field.required = true;
+      field.max = String(maxStockEstimate);
+      field.setAttribute('aria-label', code + ' 当前实物余量');
+      const row = node('div', 'order-line restore-line line');
+      const info = node('div');
+      field.placeholder = '颗数';
+      info.append(node('strong', '', code), node('p', 'detail', '账面约 ' + number(color.stock) + ' 颗'));
+      row.append(info, button('用现值', 'compact', () => { field.value = color.stock; }), field);
+      inputs.set(code, field);
+      content.append(row);
+    }
+  }
+  const submit = button('确认撤销完工', 'button primary', () => {
+    const actual = {};
+    for (const [code, field] of inputs) {
+      if (!field.reportValidity()) return;
+      actual[code] = field.valueAsNumber;
+    }
+    void enqueue('finish', {
+      undo: true, patternId: pattern.id, name: pattern.name, expected: undo.version, actual
+    }, () => { view.section = undo.checked ? 'plan' : 'wish'; });
+  });
+  content.append(actions(button('取消', 'button secondary', () => dialog.close()), submit));
+  showDialog('撤销这次完工？', content);
 }
 
 function openFinish(data, pattern) {
@@ -804,6 +988,9 @@ function openFinish(data, pattern) {
 
   const deductions = new Map();
   const recent = new Map();
+  const colors = new Map(data.colors.map(color => [color.code, color]));
+  const warning = node('p', 'notice');
+  content.append(warning);
   for (const item of pattern.items) {
     deductions.set(item.code, (deductions.get(item.code) || 0) + Math.ceil(item.qty * (1 + data.config.lossRate)));
     if (item.recent && !recent.has(item.code)) recent.set(item.code, item.recent);
@@ -821,22 +1008,30 @@ function openFinish(data, pattern) {
       return notice('请填写 ' + invalid.code + ' 完工后实物余量');
     }
     void enqueue('finish', {
-      patternId: pattern.id, name: pattern.name, expected: pattern.finishVersion, reviewed: [...recent.keys()],
+      patternId: pattern.id, name: pattern.name, expected: pattern.finishVersion, planVersion: pattern.version,
+      reviewed: [...recent.keys()],
       overrides: Object.fromEntries(selected.map(c => [c.code, c.amount.valueAsNumber]))
     });
   }, !pattern.items.length);
   const updateSummary = () => {
     const physical = new Set(controls.filter(c => c.check.checked).map(c => c.code));
     let qty = 0;
-    for (const [code, dose] of deductions) if (!physical.has(code)) qty += dose;
+    const shortages = [];
+    for (const [code, dose] of deductions) {
+      if (physical.has(code)) continue;
+      qty += dose;
+      if (!colors.get(code)?.counted || colors.get(code).stock < dose) shortages.push(code);
+    }
+    warning.hidden = !shortages.length;
+    warning.textContent = shortages.slice(0, 4).join('、') + (shortages.length > 4 ? ' 等 ' + shortages.length + ' 色' : '') +
+      ' 账面余量不足或未盘点。请核实已拼完，库存最低扣到 0。';
     summary.textContent = '按图纸用量需扣 ' + number(qty) + ' 颗' +
       (physical.size ? ' · ' + physical.size + ' 色按实物余量结账' : '');
     exceptionTitle.textContent = '按实物余量结账' + (physical.size ? ' · 已选 ' + physical.size + ' 色' : '');
-    confirm.textContent = physical.size ? '确认完工' : '按图纸用量确认完工';
+    confirm.textContent = shortages.length ? '已核实，确认完工' : physical.size ? '确认完工' : '按图纸用量确认完工';
   };
 
   if (recent.size) {
-    const colors = new Map(data.colors.map(color => [color.code, color]));
     content.append(node('p', 'detail', recent.size + ' 色近期校准过。已经按拼完后的余量更新过的颜色，可以在下方单独处理。'));
     exceptions.append(exceptionTitle);
     for (const [code, history] of recent) {
@@ -985,9 +1180,13 @@ async function enqueue(action, args, afterSave) {
     const queueId = crypto.randomUUID();
     device = await updateDevice(current => appendIntent(current, action, args, queueId));
     if (dialog.open) dialog.close();
-    notice('已保存在手机 · 待同步');
-    render();
+    if (action === 'setPlan' && args.mode === 'undoMove') {
+      notice(device.queue.some(op => op.id === queueId) ? '正在撤销计划操作' : '已撤销计划操作');
+    } else if (action === 'setPlan' && device.snapshot.features?.patternPlans) {
+      offerPlanUndo(args, queueId);
+    } else notice('已保存在手机 · 待同步');
     if (afterSave) afterSave();
+    render();
     void sync();
   } catch (err) {
     notice(err.message || '暂时无法保存，请重试');
@@ -1023,6 +1222,11 @@ const settingsError = new Set(['AUTH', 'ORIGIN', 'RELAY_AUTH', 'SETUP']);
 
 async function sync() {
   if (busy || clearing) return;
+  if (!navigator.onLine) {
+    connectionError = '网络暂不可用';
+    renderStatus();
+    return;
+  }
   busy = true;
   renderStatus();
   const cycle = async () => {
@@ -1049,6 +1253,7 @@ async function sync() {
           }));
           connectionError = err.message;
           if (!permanent.has(err.code)) return;
+          notice(err.message + ' · 请点待同步查看');
           break;
         }
         lastMessage = result.message;
@@ -1071,7 +1276,7 @@ async function sync() {
           snapshot.proposal.safety.some(safety => safety.code === it.code)).map(it => it.code));
       }
       view.safety = new Set([...view.safety].filter(code => snapshot.proposal.safety.some(it => it.code === code)));
-      if (lastMessage) notice(lastMessage);
+      if (lastMessage && !connectionError && ($('toast').hidden || !$('toast').querySelector('.toast-undo'))) notice(lastMessage);
     } catch (err) { connectionError = err.message; }
   };
   try {
