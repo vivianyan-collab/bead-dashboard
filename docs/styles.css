@@ -82,26 +82,50 @@ h3 { font-size: .98rem; }
 .detail { overflow-wrap: anywhere; }
 .mono { font-variant-numeric: tabular-nums lining-nums; }
 .block { display: block; }
-.review-card { background: #fff6dc; border-color: #eddba8; }
-.review-card .card-head { margin-bottom: 4px; }
+.review-card { background: #fff6dc; border-color: #eddba8; padding-bottom: 5px; }
+.review-card .card-head { margin-bottom: 8px; }
+.review-card .text-button { padding-inline: 0; }
+.review-card .purchase-options { position: relative; display: block; }
+.single-review { position: relative; }
+/* 唯一的核对行可从标题处点开，底部的采购选项保留独立点击范围。 */
+.single-review .review-row::after { content: ''; position: absolute; inset: 0; border-radius: var(--radius); }
 .review-row {
   width: 100%;
   display: grid;
-  grid-template-columns: 22px minmax(33px, auto) minmax(65px, auto) 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 7px;
-  min-height: 44px;
-  padding: 5px 0;
+  gap: 10px;
+  min-height: 60px;
+  padding: 8px 0;
   text-align: left;
   border: 0;
   border-top: 1px solid #ebdfbc;
   background: transparent;
 }
 .review-row:active, .trial-check:active { background: var(--yellow); }
-.review-row .swatch { width: 22px; height: 22px; border-radius: 7px; }
-.code { font-size: .94rem; }
+.review-row .swatch { width: 34px; height: 34px; border-radius: 10px; }
+.review-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 9px; }
+.code { font-size: .96rem; }
 .quantity, .review-reason { font-size: .76rem; color: var(--muted); }
-.review-reason { justify-self: end; text-align: right; color: var(--rust); overflow-wrap: anywhere; }
+.review-reason { flex-basis: 100%; line-height: 1.4; color: var(--rust); overflow-wrap: anywhere; }
+.review-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 11px;
+  color: var(--accent-dark);
+  background: #ffe7ba;
+  font-size: .84rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+@media (max-width: 360px) {
+  .review-row { gap: 6px; }
+  .review-row .swatch { width: 28px; height: 28px; border-radius: 8px; }
+  .review-action { padding-inline: 7px; }
+}
 .chevron { color: var(--accent); font-weight: 650; font-size: 1.24rem; line-height: 1; }
 .purchase-card { padding-bottom: 4px; }
 .plan-summary { padding: 0; }
@@ -343,6 +367,28 @@ dialog::backdrop { background: #39292269; }
 .finish-summary { margin: 4px 0 8px; font-weight: 700; line-height: 1.45; }
 .finish-exceptions > summary { min-height: 44px; padding-block: 11px; }
 .finish-confirm { min-height: 44px; }
+.finish-changes { margin: 8px 0; display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
+.finish-changes summary { cursor: pointer; padding: 7px 0; }
+.finish-color {
+  display: grid;
+  gap: 7px;
+  grid-template-columns: 19px minmax(30px, auto) 1fr auto;
+  align-items: center;
+  min-height: 36px;
+  border-bottom: 1px solid var(--line);
+  font-size: .78rem;
+  font-variant-numeric: tabular-nums;
+}
+.finish-color .swatch { width: 18px; height: 18px; border-radius: 6px; }
+.finish-color span:last-child { max-width: 7em; text-align: right; color: var(--ink); }
+.queue-meta { font-size: .78rem; margin-bottom: 10px; }
+.sync-item { display: grid; gap: 8px; padding: 14px 0; }
+.sync-item h3 { overflow-wrap: anywhere; font-size: .93rem; }
+.sync-item .tag { flex: none; }
+.queue-buttons { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.queue-buttons .primary { flex: 1; min-height: 44px; }
+.queue-buttons .text-button, .actions .queue-clear { color: var(--muted); min-height: 44px; }
+.actions .queue-clear { flex: 0 1 auto; }
 .field { display: grid; gap: 5px; margin: 10px 0; font-size: .88rem; }
 .error-text { color: var(--rust); }
 .trial-form > .detail { margin-top: 6px; }

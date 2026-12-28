@@ -1,6 +1,7 @@
 import { readDevice, updateDevice } from './storage.mjs';
 import { appendIntent, colorsToReview, describe, draftDifferences, filterColors, groupPatterns, isLow, normalizeCode,
-  number, overlay, planSummary, selectedItems, sortCodes, swatch, warningReason, yen } from './model.mjs';
+  finishPreview, finishReview, isFinishConflict, nextToSync, replaceFinish, waitingFor, withSnapshot,
+  number, overlay, planSummary, reviewSummary, selectedItems, sortCodes, swatch, warningReason, yen } from './model.mjs';
 import { assessPattern, parseLegend, readLegend } from './trial-model.mjs';
 
 const $ = id => document.getElementById(id);
@@ -12,6 +13,8 @@ const trial = { text: '', total: '', colorCount: '', name: '', size: '', photo: 
   top: '65', bottom: '100', hints: '', started: false, busy: false, refresh: null };
 let device = { connection: null, snapshot: null, queue: [] };
 let busy = false;
+let runningSync;
+let refreshedAt = 0;
 let clearing = false;
 let submitting = false;
 let connectionError = '';
@@ -123,7 +126,7 @@ function start() {
     window.addEventListener('offline', () => { connectionError = '网络暂不可用'; renderStatus(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) void sync(); });
     setInterval(() => {
-      const first = device.queue[0];
+      const first = nextToSync(device);
       if (!document.hidden && first && !first.blocked && !first.needsSettings) void sync();
     }, 45000);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -143,12 +146,14 @@ function showStorageError() {
 function renderStatus() {
   const n = device.queue.length;
   const status = $('sync-status');
-  const clock = device.snapshot ? '上次同步 ' + stamp(device.snapshot.updatedAt) : '尚未同步';
-  status.textContent = busy ? '同步中…' : connectionError ? clock + ' · ' + connectionError : clock;
-  $('queue-label').textContent = n ? '待同步' : '同步';
+  const blocked = device.queue.filter(op => op.blocked).length;
+  const clock = device.snapshot ? (n ? '读取于 ' : '上次同步 ') + stamp(device.snapshot.updatedAt) : '尚未同步';
+  const info = connectionError || (blocked && blocked < n ? blocked + ' 笔待复核' : '');
+  status.textContent = busy ? '同步中…' : info ? clock + ' · ' + info : clock;
+  $('queue-label').textContent = n ? (blocked === n ? '待复核' : '待同步') : '同步';
   $('queue-count').textContent = String(n);
   $('queue-count').hidden = !n;
-  $('open-queue').setAttribute('aria-label', '查看同步记录，' + n + ' 条待同步');
+  $('open-queue').setAttribute('aria-label', '查看同步记录，' + blocked + ' 笔待复核，' + (n - blocked) + ' 笔待同步');
 }
 
 function render() {
@@ -171,8 +176,11 @@ function render() {
   if (!data.features?.patternPlans) {
     panels.push(node('p', 'card notice', '同步新版豆仓后可使用再拼和撤销。若一直显示此提示，请更新 WebAppApi.gs 的部署版本。'));
   }
+  if (review.length <= 4) view.showReview = false;
   if (review.length) panels.push(reviewCard(data, review));
-  panels.push(purchaseCard(data, review.length), trialEntry(!review.length && !data.proposal.mustBuy.length),
+  // 只有实际缺口才需要在核对卡之外另列采购清单。
+  if (!review.length || data.proposal.mustBuy.length) panels.push(purchaseCard(data, review.length));
+  panels.push(trialEntry(!review.length && !data.proposal.mustBuy.length),
     metricsCard(data, groups.ready.length));
   if (data.transit.length) panels.push(receivingCard(data));
   panels.push(inventoryCard(data), patternCard(data, groups));
@@ -185,20 +193,43 @@ function render() {
 }
 
 function reviewCard(data, review) {
-  const { element, head } = box('回家先核对', 'review', 'review-card');
-  head.append(badge(review.length + ' 色', 'warn'));
+  const { patterns, mustBuy } = data.proposal;
+  const combined = !mustBuy.length;
+  const title = combined ? reviewSummary(patterns, review) : '回家先核对';
+  const { element, head } = box(title, 'review', 'review-card');
+  if (!combined) head.append(badge(review.length + ' 色', 'warn'));
+  if (review.length === 1) element.classList.add('single-review');
   for (const color of view.showReview ? review : review.slice(0, 4)) {
-    const row = button('', 'review-row', () => openCalibration(data, color, { review: true }));
-    row.setAttribute('aria-label', '核对 ' + color.code);
-    row.append(colorDot(color), node('strong', 'code', color.code),
-      node('span', 'quantity mono', color.counted ? '约 ' + number(color.stock) + ' 颗' : '待盘点'),
-      node('span', 'review-reason', color.reviewPending ? color.reviewBlocked ? '同步待复核' : '待同步' : warningReason(color)),
-      node('span', 'chevron', '›'));
+    const row = button('', 'review-row', color.pending ? openQueue : () => openCalibration(data, color, { review: true }));
+    const quantity = color.counted ? '约 ' + number(color.stock) + ' 颗' : '未盘点';
+    const reason = color.pending
+      ? (color.reviewBlocked ? '同步有变化，请查看记录' : '已保存在手机，待同步后重算')
+      : warningReason(color);
+    const label = color.pending ? (color.reviewBlocked ? '看记录' : '待同步') : '去核对';
+    row.setAttribute('aria-label', (color.pending ? '查看同步记录 ' : '核对 ') + color.code);
+    const info = node('span', 'review-info');
+    const amount = node('span', 'quantity mono', quantity);
+    const hint = node('span', 'review-reason', reason);
+    amount.id = 'review-qty-' + color.code;
+    hint.id = 'review-hint-' + color.code;
+    row.setAttribute('aria-describedby', amount.id + ' ' + hint.id);
+    info.append(node('strong', 'code', color.code), amount, hint);
+    const action = node('span', 'review-action', label);
+    action.append(node('span', 'chevron', '›'));
+    row.append(colorDot(color), info, action);
     element.append(row);
   }
   if (review.length > 4) element.append(button(view.showReview ? '收起' : '查看剩下 ' + (review.length - 4) + ' 色',
     'text-button', () => { view.showReview = !view.showReview; render(); }));
+  if (combined) appendPurchaseOptions(element, data);
   return element;
+}
+
+function appendPurchaseOptions(card, data) {
+  const details = [];
+  if (data.proposal.safety.length) details.push(data.proposal.safety.length + ' 色可选备用');
+  if (data.draft) details.push(data.draft.pendingPayment ? '付款待同步' : '查看已保存草稿');
+  if (details.length) card.append(button(details.join(' · ') + ' ›', 'text-button purchase-options', () => openPurchase(data)));
 }
 
 const packsOf = items => items.reduce((sum, item) => sum + item.packs, 0);
@@ -213,29 +244,21 @@ function shippingLabel(data, packs) {
 function purchaseCard(data, reviewCount) {
   const { mustBuy, safety, patterns } = data.proposal;
   const stale = device.queue.length || connectionError || !navigator.onLine;
-  // 只在同步完成后给出新结论，避免把手机上的新库存和上一次表格需求混在一起。
-  const conclusion = device.queue.length
-    ? planSummary(device.snapshot, colorsToReview(device.snapshot.colors).length)
-    : planSummary(data, reviewCount);
   if (!mustBuy.length) {
+    // 暂存期间只显示上次同步的备料结论。
+    const conclusion = planSummary(device.queue.length ? device.snapshot : data, 0);
     const card = node('section', 'card plan-summary summary-' + (stale ? 'check' : conclusion.kind));
     card.id = 'purchase';
     const waiting = conclusion.kind === 'waiting' && data.transit.length;
     const empty = conclusion.kind === 'empty';
     const open = button('', 'entry-button', () => {
       if (waiting) jump('receiving');
-      else if (conclusion.kind === 'check' && reviewCount) jump('review');
       else showPatterns(empty ? 'wish' : 'plan');
     });
     const count = stale ? '上次同步 · ' + patterns + ' 张备拼' : patterns + ' 张备拼';
     open.append(node('span', 'summary-count', count), node('strong', '', conclusion.title), node('span', 'chevron', '›'));
     card.append(open);
-    if (safety.length || data.draft) {
-      const details = [];
-      if (safety.length) details.push(safety.length + ' 色可选备用');
-      if (data.draft) details.push(data.draft.pendingPayment ? '付款待同步' : '查看已保存草稿');
-      card.append(button(details.join(' · ') + ' ›', 'text-button', () => openPurchase(data)));
-    }
+    appendPurchaseOptions(card, data);
     return card;
   }
   const { element, head } = box(patterns + ' 张备拼 · 还需补买', 'purchase', 'purchase-card');
@@ -863,6 +886,10 @@ function patternStatus(pattern) {
 
 function patternAction(data, pattern) {
   const done = pattern.state === '已完工';
+  const pending = device.queue.find(op => op.args.patternId === pattern.id && isFinishConflict(op));
+  if (pending && !done && pattern.checked) {
+    return button('复核完工', 'pattern-action warning', () => void openRecovery(pending.id));
+  }
   if (pattern.pending) return button(pattern.pendingLabel || '待同步', 'text-button', openQueue);
   if (done) return button('再拼一次', 'pattern-action', () => repeatPattern(pattern), !data.features?.patternPlans || !pattern.items.length);
   if (pattern.archived) return button('恢复', 'pattern-action', () => movePattern(pattern, false));
@@ -979,12 +1006,46 @@ function openUndoFinish(data, pattern) {
   showDialog('撤销这次完工？', content);
 }
 
-function openFinish(data, pattern) {
+async function openRecovery(id) {
+  const loading = node('p', 'detail empty', '正在读取最新库存…');
+  showDialog('重新确认完工', loading);
+  // 刚更新完看板时直接复用读数。提交时仍由表格逐色校验版本。
+  if (busy || connectionError || !navigator.onLine || Date.now() - refreshedAt > 20000) await sync();
+  if (!dialog.open || !loading.isConnected) return;
+  if (connectionError || !refreshedAt || !navigator.onLine) {
+    openQueue('暂时读不到最新库存，原记录已保留。联网后再点「重新确认完工」。');
+    return;
+  }
+  const index = device.queue.findIndex(op => op.id === id);
+  const op = device.queue[index];
+  if (!op || !isFinishConflict(op)) return openQueue();
+  if (waitingFor(device, index)) return openQueue('请先处理前面有关联的记录。');
+  const review = finishReview(device.snapshot, op);
+  if (!review.pattern) return openQueue();
+  openFinish(device.snapshot, review.pattern, op, review);
+}
+
+function changeNotes(changes) {
+  const note = node('div', 'notice finish-changes');
+  const lines = changes.map(change => node('p', '', change));
+  note.append(...lines.slice(0, 3));
+  if (lines.length > 3) {
+    const more = node('details');
+    more.append(node('summary', '', '另有 ' + (lines.length - 3) + ' 处变化'), ...lines.slice(3));
+    note.append(more);
+  }
+  return note;
+}
+
+function openFinish(data, pattern, original, review) {
   const content = node('div');
+  const preview = review?.preview || finishPreview(data, pattern);
+  const overrides = original?.args.overrides || {};
   const loss = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 }).format(data.config.lossRate);
   const summary = node('p', 'finish-summary');
   summary.setAttribute('aria-live', 'polite');
   content.append(node('p', 'detail', pattern.name + ' · 默认损耗 ' + loss), summary);
+  if (review) content.append(changeNotes(review.changes));
 
   const deductions = new Map();
   const recent = new Map();
@@ -997,6 +1058,21 @@ function openFinish(data, pattern) {
   }
 
   const controls = [];
+  const breakdown = new Map();
+  let acknowledge;
+  if (review?.lost.length) {
+    const without = review.lost.filter(code => deductions.has(code));
+    const old = review.lost.map(code => code + ' ' + number(overrides[code]) + ' 颗').join('、');
+    const removed = review.lost.length > without.length ? '已移出图纸的色号不扣减。' : '';
+    content.append(node('p', 'notice timeout-note', '上次手填的余量无法沿用（' + old + '）。' + removed));
+    if (without.length) {
+      const explanation = node('label', 'row-action detail');
+      acknowledge = input('checkbox');
+      explanation.append(acknowledge, node('span', '', without.join('、') + ' 已超出近期校准范围。我确认这些颜色还需要按图扣减。'));
+      content.append(explanation);
+      content.append(node('p', 'detail', '如果已经按完工后的余量校准过，请先关闭，不要再次扣减。'));
+    }
+  }
   const exceptions = node('details', 'inline-details finish-exceptions');
   const exceptionTitle = node('summary', '', '按实物余量结账');
   const confirm = button('按图纸用量确认完工', 'button primary finish-confirm', () => {
@@ -1011,10 +1087,11 @@ function openFinish(data, pattern) {
       patternId: pattern.id, name: pattern.name, expected: pattern.finishVersion, planVersion: pattern.version,
       reviewed: [...recent.keys()],
       overrides: Object.fromEntries(selected.map(c => [c.code, c.amount.valueAsNumber]))
-    });
+    }, null, preview, original);
   }, !pattern.items.length);
   const updateSummary = () => {
     const physical = new Set(controls.filter(c => c.check.checked).map(c => c.code));
+    confirm.disabled = !pattern.items.length || Boolean(acknowledge && !acknowledge.checked);
     let qty = 0;
     const shortages = [];
     for (const [code, dose] of deductions) {
@@ -1029,30 +1106,57 @@ function openFinish(data, pattern) {
       (physical.size ? ' · ' + physical.size + ' 色按实物余量结账' : '');
     exceptionTitle.textContent = '按实物余量结账' + (physical.size ? ' · 已选 ' + physical.size + ' 色' : '');
     confirm.textContent = shortages.length ? '已核实，确认完工' : physical.size ? '确认完工' : '按图纸用量确认完工';
+    for (const part of controls) {
+      if (part.result) part.result.textContent = physical.has(part.code) ? '按实物余量结账' :
+        '扣 ' + number(deductions.get(part.code)) + ' 颗';
+    }
   };
+
+  acknowledge?.addEventListener('change', updateSummary);
+  if (review) {
+    const list = node('details', 'inline-details finish-breakdown');
+    list.append(node('summary', '', '查看最新用量 · ' + deductions.size + ' 色'));
+    for (const [code, dose] of deductions) {
+      const color = colors.get(code);
+      const row = node('div', 'finish-color detail');
+      const before = color.counted ? '库存 ' + number(color.stock) + ' 颗' : '未盘点';
+      const result = node('span', '', '扣 ' + number(dose) + ' 颗');
+      breakdown.set(code, result);
+      row.append(colorDot(color), node('strong', '', code), node('span', '', before), result);
+      list.append(row);
+    }
+    content.append(list);
+  }
 
   if (recent.size) {
     content.append(node('p', 'detail', recent.size + ' 色近期校准过。已经按拼完后的余量更新过的颜色，可以在下方单独处理。'));
     exceptions.append(exceptionTitle);
-    for (const [code, history] of recent) {
+    const hasSaved = code => Object.hasOwn(overrides, code);
+    if ([...recent.keys()].some(hasSaved)) {
+      content.append(node('p', 'notice timeout-note', '已带入上次手填的余量，请核对后再确认。勾选的色号会直接记为所填数量。'));
+      exceptions.open = true;
+    }
+    for (const [code, history] of [...recent].sort(([a], [b]) => Number(hasSaved(b)) - Number(hasSaved(a)))) {
       const current = colors.get(code);
       const part = node('div', 'line');
       const check = input('checkbox');
       const choice = node('label', 'row-action');
       choice.append(check, node('strong', '', code), node('span', 'detail', '用实物余量'));
-      const amount = input('number', current?.counted ? current.stock : '');
+      check.checked = hasSaved(code);
+      const amount = input('number', check.checked ? overrides[code] : current?.counted ? current.stock : '');
       amount.max = String(maxStockEstimate);
       amount.required = true;
       const field = label('完工后实物余量（颗）', amount);
       amount.setAttribute('aria-label', code + ' 完工后实物余量');
-      field.hidden = true;
+      field.hidden = !check.checked;
       check.addEventListener('change', () => {
         field.hidden = !check.checked;
         updateSummary();
       });
       part.append(choice, node('p', 'detail', stamp(history.at) + ' 校准' +
         (history.qty == null ? '' : '为 ' + number(history.qty) + ' 颗')), field);
-      controls.push({ code, check, amount });
+      if (original) part.append(node('p', 'detail', '当前库存 ' + number(current?.stock) + ' 颗 · 按图需扣 ' + number(deductions.get(code)) + ' 颗'));
+      controls.push({ code, check, amount, result: breakdown.get(code) });
       exceptions.append(part);
     }
     content.append(exceptions);
@@ -1060,7 +1164,7 @@ function openFinish(data, pattern) {
   if (!pattern.items.length) content.append(node('p', 'detail', '这张图纸暂无色号用量明细。'));
   updateSummary();
   content.append(actions(confirm));
-  showDialog('完工核销', content);
+  showDialog(original ? '重新确认完工' : '完工核销', content);
 }
 
 function normalizeUrl(raw) {
@@ -1111,20 +1215,49 @@ function openSettings() {
   showDialog('连接设置', form);
 }
 
-function openQueue() {
+function openQueue(message) {
   const body = node('div');
-  body.append(node('p', 'detail', device.snapshot ? '上次同步 ' + stamp(device.snapshot.updatedAt) : '尚未同步'));
-  for (const op of device.queue) {
-    const row = node('div', 'line');
-    row.append(node('h3', '', describe(op)), node('p', op.blocked ? 'notice' : 'detail',
-      op.message || '已存到这部手机 · ' + stamp(op.created)));
+  const meta = node('div', 'spread queue-meta detail');
+  meta.append(node('span', '', device.snapshot ? '上次读取豆仓 ' + stamp(device.snapshot.updatedAt) : '尚未同步'),
+    node('span', '', 'V3.2'));
+  body.append(meta);
+  if (typeof message === 'string' || connectionError) body.append(node('p', 'notice', typeof message === 'string' ? message : connectionError));
+  for (const [index, op] of device.queue.entries()) {
+    const row = node('div', 'line sync-item');
+    const prior = waitingFor(device, index);
+    const review = isFinishConflict(op) ? finishReview(device.snapshot, op) : null;
+    const label = op.blocked ? '待复核' : prior ? '等待前一笔' : '待同步';
+    const head = node('div', 'spread');
+    head.append(node('h3', '', describe(op)), badge(label, op.blocked ? 'warn' : ''));
+    row.append(head);
+    const changes = review?.changes;
+    const reason = prior ? '等「' + describe(prior) + '」处理后再同步。' : review ?
+      (review.reason || (op.preview && changes ? changes[0] + (changes.length > 1 ? '，另有 ' + (changes.length - 1) + ' 处变化' : '') :
+        '完工时的记录与豆仓有差异，请核对最新用量。')) :
+      (op.message || '已存到这部手机 · ' + stamp(op.created));
+    row.append(node('p', op.blocked ? 'notice' : 'detail', reason));
     const dependent = device.queue.some(x => x.args.sourceId === op.id || x.args.afterId === op.id);
-    row.append(button('移除这笔', 'text-button', () => void discard(op.id), dependent));
+    const commands = node('div', 'queue-buttons');
+    if (review?.pattern && !prior) {
+      commands.append(button('重新确认完工', 'button primary', () => void openRecovery(op.id)));
+    }
+    commands.append(button('移除这笔', 'text-button', () => {
+      if (window.confirm('从这部手机移除「' + describe(op) + '」？未提交的修改将丢失，已入账的内容会保留。')) void discard(op.id);
+    }, dependent || clearing || busy));
+    row.append(commands);
     body.append(row);
   }
   if (!device.queue.length) body.append(node('p', 'detail empty', '当前没有待同步操作'));
-  body.append(actions(button('立即同步', 'button primary', () => void sync(), busy),
-    button('清空待同步', 'button secondary', async () => {
+  const blocked = device.queue.some(op => op.blocked);
+  const refreshOnly = blocked && !nextToSync(device);
+  const syncButton = button(busy ? '正在同步…' : refreshOnly ? '刷新豆仓数据' : '立即同步',
+    blocked ? 'button secondary' : 'button primary', () => {
+      void sync();
+      openQueue();
+    }, busy);
+  const footer = actions(syncButton);
+  if (device.queue.length > 1) {
+    footer.append(button('清空待同步', 'text-button queue-clear', async () => {
       if (clearing || !window.confirm('清空本机待同步操作？已入账的记录会保留。')) return;
       clearing = true;
       try {
@@ -1136,7 +1269,9 @@ function openQueue() {
         if (dialog.open) openQueue();
       }
       void sync();
-    }, !device.queue.length)));
+    }, busy));
+  }
+  body.append(footer);
   showDialog('同步记录', body);
 }
 
@@ -1168,17 +1303,19 @@ async function discard(id, refresh = true) {
     }
     return true;
   } catch (err) {
-    notice(err.message);
+    if (dialog.open) openQueue(err.message);
+    else notice(err.message);
     return false;
   }
 }
 
-async function enqueue(action, args, afterSave) {
+async function enqueue(action, args, afterSave, preview, original) {
   if (submitting) return;
   submitting = true;
   try {
     const queueId = crypto.randomUUID();
-    device = await updateDevice(current => appendIntent(current, action, args, queueId));
+    device = await updateDevice(current => original ? replaceFinish(current, original, args, preview) :
+      appendIntent(current, action, args, queueId, undefined, preview));
     if (dialog.open) dialog.close();
     if (action === 'setPlan' && args.mode === 'undoMove') {
       notice(device.queue.some(op => op.id === queueId) ? '正在撤销计划操作' : '已撤销计划操作');
@@ -1189,7 +1326,8 @@ async function enqueue(action, args, afterSave) {
     render();
     void sync();
   } catch (err) {
-    notice(err.message || '暂时无法保存，请重试');
+    if (original && dialog.open) openQueue(err.message || '暂时无法保存，请重试');
+    else notice(err.message || '暂时无法保存，请重试');
     render();
   } finally { submitting = false; }
 }
@@ -1212,7 +1350,8 @@ async function send(connection, message) {
     }
     return result.data;
   } catch (err) {
-    if (err.code) throw err;
+    if (typeof err.code === 'string') throw err;
+    if (err.name === 'AbortError') throw new Error('未收到豆仓回复，已保留记录，请稍后同步');
     throw new Error('暂时连不上豆仓');
   } finally { clearTimeout(timer); }
 }
@@ -1220,7 +1359,12 @@ async function send(connection, message) {
 const permanent = new Set(['CONFLICT', 'INVALID', 'CANCELED']);
 const settingsError = new Set(['AUTH', 'ORIGIN', 'RELAY_AUTH', 'SETUP']);
 
-async function sync() {
+function sync() {
+  if (!runningSync) runningSync = syncCycle().finally(() => { runningSync = null; });
+  return runningSync;
+}
+
+async function syncCycle() {
   if (busy || clearing) return;
   if (!navigator.onLine) {
     connectionError = '网络暂不可用';
@@ -1235,39 +1379,49 @@ async function sync() {
       if (!device.connection) return;
       const connection = device.connection;
       let lastMessage = '';
-      while (device.queue.length && !clearing) {
-        const op = device.queue[0];
-        if (op.blocked) break;
-        device = await updateDevice(current => current.queue[0]?.id === op.id
-          ? { ...current, queue: [{ ...current.queue[0], attempted: true }, ...current.queue.slice(1)] } : current);
-        if (device.queue[0]?.id !== op.id) continue;
+      while (nextToSync(device) && !clearing) {
+        let op;
+        // 在同一次存储操作里重新选取并标记，避免多个窗口覆盖新预览。
+        device = await updateDevice(current => {
+          if (current.connection?.url !== connection.url || current.connection?.key !== connection.key) {
+            throw new Error('连接信息已更改，请重新同步');
+          }
+          op = nextToSync(current);
+          if (!op) return current;
+          if (op.book !== current.snapshot?.book) throw new Error('连接的豆仓与待同步记录不一致');
+          return { ...current, queue: current.queue.map(x => x.id === op.id ? { ...x, attempted: true } : x) };
+        });
+        if (!op) break;
+        const matches = entry => entry.id === op.id && entry.revision === op.revision;
         let result;
         try {
+          refreshedAt = 0;
           result = await send(connection, { action: op.action, id: op.id, book: op.book, args: op.args });
         } catch (err) {
           device = await updateDevice(current => ({
             ...current,
-            queue: current.queue.map(entry => entry.id === op.id ? {
-              ...entry, blocked: permanent.has(err.code), needsSettings: settingsError.has(err.code), message: err.message
+            queue: current.queue.map(entry => matches(entry) ? {
+              ...entry, blocked: permanent.has(err.code), needsSettings: settingsError.has(err.code), message: err.message,
+              errorCode: err.code, checkExpiry: !!op.preview && err.code === 'CONFLICT' && !op.autoUpdated
             } : entry)
           }));
           connectionError = err.message;
           if (!permanent.has(err.code)) return;
-          notice(err.message + ' · 请点待同步查看');
-          break;
+          // 只有明确拒绝才允许其他独立请求通过。超时或网络异常仍按原编号、原顺序重试。
+          continue;
         }
         lastMessage = result.message;
-        device = await updateDevice(current => ({ ...current, queue: current.queue.filter(entry => entry.id !== op.id) }));
+        device = await updateDevice(current => ({ ...current, queue: current.queue.filter(entry => !matches(entry)) }));
       }
 
       const snapshot = await send(connection, { action: 'dashboard' });
       if (!snapshot?.book || !Array.isArray(snapshot.colors)) throw new Error('豆仓返回的数据格式有误');
       device = await updateDevice(current => {
         if (current.connection?.url !== connection.url || current.connection?.key !== connection.key) return current;
-        if (current.queue.some(entry => entry.book !== snapshot.book)) throw new Error('连接的豆仓与待同步记录不一致');
-        return { ...current, snapshot };
+        return withSnapshot(current, snapshot);
       });
-      connectionError = device.queue[0]?.blocked ? '有操作待复核' : '';
+      refreshedAt = Date.now();
+      connectionError = '';
       const savedDraft = snapshot.drafts.at(-1);
       const draftId = savedDraft?.id || null;
       if (view.draftId !== draftId) {
@@ -1280,14 +1434,14 @@ async function sync() {
     } catch (err) { connectionError = err.message; }
   };
   try {
-    if (navigator.locks?.request) await navigator.locks.request('beanbox-sync', { ifAvailable: true }, lock => lock && cycle());
+    if (navigator.locks?.request) await navigator.locks.request('beanbox-sync', cycle);
     else await cycle();
   } finally {
     busy = false;
     render();
     if (dialog.open && $('dialog-title').textContent === '同步记录') openQueue();
     if (dialog.open && $('dialog-title').textContent === '传图看能不能拼') trial.refresh?.();
-    if (!clearing && !connectionError && device.queue[0] && !device.queue[0].blocked && !device.queue[0].attempted) {
+    if (!clearing && !connectionError && nextToSync(device)) {
       setTimeout(() => { void sync(); }, 300);
     }
   }
